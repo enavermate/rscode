@@ -113,6 +113,15 @@ fn the_host_shows_a_document_in_another_column_without_making_it_active(cx: &mut
     assert!(session(cx), "a selection inside a placeholder keeps the session");
     assert!(workbench.read_with(cx, |workbench, _| workbench.snippet_choice_shown.is_none()), "the choice of an editor that is not active shows no options");
 
+    // A scroll of the shown editor is not one of the active editor: its scrollbars stay hidden.
+    std::fs::write(dir.join("long.js"), "line\n".repeat(500)).unwrap();
+    let down = json!({ "startLineNumber": 400, "startColumn": 1, "endLineNumber": 400, "endColumn": 1 });
+    show(&file_uri(&dir.join("long.js")), json!({ "position": 1, "preserveFocus": true, "selection": down }), cx);
+    workbench.read_with(cx, |workbench, _| {
+        assert_ne!(workbench.editors.group_active(second).unwrap().0.scroll, crate::editor::Scroll::default(), "the shown editor scrolls to its selection");
+        assert!(!workbench.scrollbars.shown, "the active editor's scrollbars hear nothing of a scroll in another group");
+    });
+
     open(&workbench, vec![near, json!([1, { "preserveFocus": true }])], cx).unwrap();
     assert_eq!(workbench.read_with(cx, |workbench, _| workbench.editors.id), second, "a command's open makes its column active");
     std::fs::remove_dir_all(dir).unwrap();

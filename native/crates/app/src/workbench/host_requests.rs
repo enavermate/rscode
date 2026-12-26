@@ -603,7 +603,9 @@ impl Workbench {
                 });
             }
             if scrolled {
-                self.with_group(shown, |workbench| workbench.editor_scrolled(cx));
+                // The host hears of the shown editor's visible lines (mainThreadEditor.ts `onDidScrollChange`). The
+                // scrollbars, the minimap, the CodeLens, the inlay hints and the inline values are the active editor's.
+                self.with_group(shown, |workbench| workbench.host.send_visible_ranges(&workbench.editors));
             }
             cx.notify();
             return Ok(json!(id));
