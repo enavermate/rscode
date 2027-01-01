@@ -4,11 +4,13 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use exthost::main_thread_bulk_edits::{EditKind, file_edit, kind};
-use files::operations::ExclusiveCreate;
+use files::operations::{ExclusiveCreate, FileOperation};
 use futures::channel::oneshot;
-use gpui::{AnyElement, AsyncApp, BoxShadow, Context, FocusHandle, Task, WeakEntity, Window, deferred, div, point, prelude::*, px};
+use futures::future::{Either, select};
+use gpui::{AnyElement, AnyWindowHandle, AsyncApp, BoxShadow, Context, FocusHandle, Task, WeakEntity, Window, deferred, div, point, prelude::*, px};
 use serde_json::{Value, json};
 
 use super::Workbench;
@@ -489,8 +491,9 @@ impl Workbench {
 /// edit's order, all in one undo group. Guarded creates run individually so a
 /// later failure cannot discard the inverse of an earlier successful create.
 /// The text edits' undo element is `label`, "Workspace Edit" without one.
-pub(super) async fn apply_workspace_edit(workbench: &WeakEntity<Workbench>, cx: &mut AsyncApp, dto: &Value, label: Option<&str>, guard: Option<&SaveGuard>) -> Result<(), String> {
+pub(super) async fn apply_workspace_edit(workbench: &WeakEntity<Workbench>, cx: &mut AsyncApp, dto: &Value, label: Option<&str>, save: Option<(&SaveGuard, AnyWindowHandle)>) -> Result<(), String> {
     let undo_group = files::operations::new_undo_group();
+    let guard = save.map(|(guard, _)| guard);
     let (batch, creates) = match guard {
         Some(guard) => prepare_save_edits(&dto["edits"], guard.destination())?,
         None => (Cow::Borrowed(&dto["edits"]), Vec::new()),
@@ -517,10 +520,15 @@ pub(super) async fn apply_workspace_edit(workbench: &WeakEntity<Workbench>, cx: 
     let mut creates = creates.into_iter();
     let mut after_create = false;
     for group in edits.chunk_by(|a, b| kind(a) == kind(b)) {
-        if let Some(guard) = guard {
+        if let Some((guard, window)) = save {
             if kind(&group[0]) == EditKind::File {
-                for edit in group {
+                let mut participant = CreateParticipant { workbench, window, guard, models: &mut models, pending: creates.as_slice(), undo_group, label };
+                participant.run(group, cx).await?;
+                for (index, edit) in group.iter().enumerate() {
                     let create = creates.next().expect("preflight prepared every file edit");
+                    if index > 0 && !guard.check_side_files(HashSet::new(), vec![create.path()], cx).await {
+                        return Err("Canceled".to_owned());
+                    }
                     create_in_save(workbench, cx, guard, &models, create, &edit["newResource"]["path"], undo_group).await?;
                 }
                 after_create = true;
@@ -656,6 +664,131 @@ async fn load_save_text(workbench: &WeakEntity<Workbench>, cx: &mut AsyncApp, gu
     }).map_err(|error| error.to_string())?
 }
 
+/// mainThreadFileSystemEventService.ts runs the listener before the working
+/// copy service creates the files. Keep it outside the exclusive file job:
+/// confirmation and the returned edits need the workbench that awaits the job.
+struct CreateParticipant<'a> {
+    workbench: &'a WeakEntity<Workbench>,
+    window: AnyWindowHandle,
+    guard: &'a SaveGuard,
+    models: &'a mut SaveActionModels,
+    pending: &'a [ExclusiveCreate],
+    undo_group: u64,
+    label: Option<&'a str>,
+}
+
+impl CreateParticipant<'_> {
+    fn current(&self, w: &Workbench) -> bool {
+        self.guard.is_current(w) && self.models.is_current(w) && self.pending.iter().all(|create| self.guard.allows_create(w, &create.path()))
+    }
+
+    async fn run(&mut self, group: &[Value], cx: &mut AsyncApp) -> Result<(), String> {
+        let Some((edit, before)) = self.request(group, cx).await? else { return self.recheck(cx).await };
+        let (batch, _) = prepare_save_edits(&edit["edits"], self.guard.destination())?;
+        let edits = batch.as_array().ok_or_else(|| "Invalid onWillCreateFiles workspace edit".to_owned())?;
+        if edits.is_empty() { return self.recheck(cx).await }
+        let paths = edited_files(self.guard, edits)?;
+        self.models.include(&paths, before);
+        if !paths.is_empty() {
+            // Siblings must exist before the create. Recheck the selection and
+            // aliases before reading them, then again after the asynchronous reads.
+            if self.pending.iter().any(|create| paths.contains(&create.path())) {
+                return Err("onWillCreateFiles cannot edit a file before it is created".to_owned());
+            }
+            self.recheck(cx).await?;
+            load_save_text(self.workbench, cx, self.guard, self.models, paths).await?;
+        }
+        self.recheck(cx).await?;
+        let workbench = self.workbench;
+        workbench.update(cx, |w, cx| {
+            if !self.current(w) || !edits.iter().all(|edit| allowed_in_save(self.guard, w, edit)) {
+                return Err("Canceled".to_owned());
+            }
+            w.apply_workspace_text_edits(batch.as_ref(), &Value::Null, self.undo_group, self.label, cx)
+                .map_err(|error| error["message"].as_str().unwrap_or_default().to_owned())?;
+            self.guard.changed(w);
+            self.models.changed(w);
+            Ok(())
+        }).map_err(|error| error.to_string())?
+    }
+
+    /// Also recheck the selected file and outstanding siblings after an empty
+    /// response, a timeout or an explicit Skip Changes.
+    async fn recheck(&self, cx: &mut AsyncApp) -> Result<(), String> {
+        let paths = self.pending.iter().map(ExclusiveCreate::path).collect();
+        if !self.guard.check_side_files(self.models.paths(), paths, cx).await
+            || !self.workbench.update(cx, |w, _| self.current(w)).unwrap_or(false)
+        {
+            return Err("Canceled".to_owned());
+        }
+        Ok(())
+    }
+
+    async fn request(&self, group: &[Value], cx: &mut AsyncApp) -> Result<Option<(Value, SaveActionModels)>, String> {
+        let request = self.workbench.update(cx, |w, _| {
+            if !self.current(w) { return Err("Canceled".to_owned()) }
+            let timeout = w.setting("files.participants.timeout");
+            let millis = timeout.as_f64().unwrap_or_default();
+            if millis <= 0.0 { return Ok(None) }
+            let files = self.pending.iter().zip(group).map(|(create, edit)| {
+                json!({ "target": create_target(&create.path(), &edit["newResource"]["path"]) })
+            }).collect();
+            let before = SaveActionModels::before_participant(w);
+            let args = vec![json!(FileOperation::Create as u8), Value::Array(files), timeout];
+            let call = w.host.call_cancellable("ExtHostFileSystemEventService", "$onWillRunFileOperation", args);
+            Ok(Some((call, Duration::from_millis(millis as u64), before)))
+        }).map_err(|error| error.to_string())??;
+        let Some((call, timeout, before)) = request else { return Ok(None) };
+        // Dropping the receiver cancels the host request. The deadline never
+        // applies to the user's confirmation or Refactor Preview.
+        let mut data = match select(call, cx.background_executor().timer(timeout)).await {
+            Either::Left((Ok(Ok(data)), _)) => data,
+            Either::Left((Ok(Err(error)), _)) => {
+                eprintln!("[file participants] {error}");
+                return Ok(None);
+            }
+            Either::Left((Err(_), _)) => return Err("Canceled".to_owned()),
+            Either::Right(_) => return Ok(None),
+        };
+        if data.is_null() { return Ok(None) }
+        let edits = data["edit"]["edits"].as_array().ok_or_else(|| "Invalid onWillCreateFiles workspace edit".to_owned())?;
+        if edits.is_empty() { return Ok(None) }
+        if edits.iter().any(|edit| kind(edit) != EditKind::Text || !edit["textEdit"].is_object()) {
+            return Err("Save As supports only text edits from onWillCreateFiles".to_owned());
+        }
+        let needs_confirmation = edits.iter().any(|edit| edit["metadata"]["needsConfirmation"] == true);
+        let names = data["extensionNames"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let answer = self.ask(cx, |w, window, cx| {
+            w.confirm_participant_edits(FileOperation::Create as u64, names, needs_confirmation, window, cx)
+        }).await?;
+        if answer.is_null() { return Ok(None) }
+        let preview = answer.as_bool().ok_or_else(|| "Invalid file participant confirmation".to_owned())?;
+        let edit = if preview || needs_confirmation {
+            self.ask(cx, |w, window, cx| w.preview_workspace_edit(&data["edit"], window, cx)).await?
+        } else {
+            data["edit"].take()
+        };
+        Ok(Some((edit, before)))
+    }
+
+    async fn ask(&self, cx: &mut AsyncApp, ask: impl FnOnce(&mut Workbench, &mut Window, &mut Context<Workbench>) -> Outcome) -> Result<Value, String> {
+        let Ok(Ok(Some(answer))) = self.window.update(cx, |_, window, cx| {
+            self.workbench.update(cx, |w, cx| self.current(w).then(|| ask(w, window, cx)))
+        }) else { return Err("Canceled".to_owned()) };
+        match answer {
+            Outcome::Ready(result) => result,
+            Outcome::Pending(pending) => pending.await.map_err(|_| "Canceled".to_owned())?,
+        }.map_err(|error| error["message"].as_str().unwrap_or("Canceled").to_owned())
+    }
+}
+
+fn create_target(path: &Path, uri_path: &Value) -> Value {
+    // fsPath lowercases the Windows drive. Both events carry its URI spelling.
+    let mut target = crate::editor::uri_value("file", path);
+    if cfg!(windows) { target["path"].clone_from(uri_path); }
+    target
+}
+
 async fn create_in_save(workbench: &WeakEntity<Workbench>, cx: &mut AsyncApp, guard: &SaveGuard, models: &SaveActionModels, create: ExclusiveCreate, uri_path: &Value, group: u64) -> Result<(), String> {
     let path = create.path();
     let receiver = workbench.update(cx, |w, _| {
@@ -669,12 +802,9 @@ async fn create_in_save(workbench: &WeakEntity<Workbench>, cx: &mut AsyncApp, gu
     let current = workbench.update(cx, |w, _| {
         w.push_file_undo(undo);
         if written.is_ok() {
-            // Report the create without reloading any live side model. Use the
-            // supplied URI path because fsPath lowercases the Windows drive.
-            let mut target = crate::editor::uri_value("file", &path);
-            if cfg!(windows) { target["path"].clone_from(uri_path); }
+            // Report the create without reloading any live side model.
             w.host.send("ExtHostFileSystemEventService", "$onDidRunFileOperation", vec![
-                json!(files::operations::FileOperation::Create as u8), json!([{ "target": target }]),
+                json!(FileOperation::Create as u8), json!([{ "target": create_target(&path, uri_path) }]),
             ]);
         }
         guard.is_current(w) && models.is_current(w) && guard.allows_create(w, &path)

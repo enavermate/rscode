@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{ErrorKind, Read, Write};
 use std::rc::{Rc, Weak};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use config::configuration::Overrides;
@@ -86,6 +87,29 @@ impl SaveActionModels {
         models
     }
 
+    /// onWillCreateFiles can introduce a resource the original action never
+    /// mentioned. Remember identities only, then keep just the approved paths.
+    pub(super) fn before_participant(w: &Workbench) -> Self {
+        let mut models = Self::default();
+        for editor in w.editors.all_editors() {
+            let doc = editor.document();
+            if doc.scheme == "file" && doc.open_error.is_none() {
+                models.0.entry(doc.path.clone()).or_insert_with(|| Some((Rc::downgrade(&editor.model), editor.text_model().version_id)));
+            }
+        }
+        models
+    }
+
+    pub(super) fn include(&mut self, paths: &HashSet<PathBuf>, mut before: Self) {
+        for path in paths {
+            self.0.entry(path.clone()).or_insert_with(|| before.0.remove(path).flatten());
+        }
+    }
+
+    pub(super) fn paths(&self) -> HashSet<PathBuf> {
+        self.0.keys().cloned().collect()
+    }
+
     pub(super) fn is_current(&self, w: &Workbench) -> bool {
         self.0.iter().all(|(path, seen)| match (seen, w.editors.model("file", path)) {
             (None, None) => true,
@@ -157,8 +181,12 @@ impl SaveGuard {
         if text.is_empty() && creates.is_empty() { return true }
         let source = on_disk(&save.scheme).then(|| save.path.clone());
         let target = save.target.clone();
+        let selected = save.destination.clone();
         cx.background_executor().spawn(async move {
+            // The path can name a different file while a listener or its preview is pending.
+            let creating = !creates.is_empty();
             check_save_action_paths(source.as_deref(), &target, text, creates).is_some()
+                && (!creating || SaveDestination::still_selected(selected.as_deref(), &target, source.as_deref()))
         }).await
     }
 
@@ -192,7 +220,7 @@ pub(super) struct SaveAs {
     version: u32,
     draft: Option<Draft>,
     target: PathBuf,
-    destination: Option<SaveDestination>,
+    destination: Option<Arc<SaveDestination>>,
     staged: bool,
     rejected: Cell<bool>,
     file: Weak<RefCell<TextModel>>,
@@ -307,10 +335,7 @@ impl SaveAs {
 
     fn destination_changed(&self) -> bool {
         let source = on_disk(&self.scheme).then_some(self.path.as_path());
-        match &self.destination {
-            Some(selected) => selected.validate(&selected.file, &self.target, source).is_err(),
-            None => SaveDestination::exists(&self.target).unwrap_or(true),
-        }
+        !SaveDestination::still_selected(self.destination.as_deref(), &self.target, source)
     }
 }
 
@@ -335,6 +360,13 @@ impl PartialEq for SaveDestination {
 }
 
 impl SaveDestination {
+    fn still_selected(selected: Option<&Self>, target: &Path, source: Option<&Path>) -> bool {
+        match selected {
+            Some(selected) => selected.validate(&selected.file, target, source).is_ok(),
+            None => matches!(Self::exists(target), Ok(false)),
+        }
+    }
+
     fn exists(path: &Path) -> std::io::Result<bool> {
         files::unc::check_unc_access(path)?;
         match std::fs::symlink_metadata(path) {
@@ -790,7 +822,7 @@ impl Workbench {
             return Ok(());
         }
         files::unc::check_unc_access(path).map_err(|error| SaveError::Other(files::unc::provider_message(&error)))?;
-        let guarded = options.save_as.as_ref().map(|save| save.destination.as_ref())
+        let guarded = options.save_as.as_ref().map(|save| save.destination.as_deref())
             .or_else(|| options.destination.as_ref().map(|destination| destination.file.as_ref()));
         let source = options.save_as.as_ref().filter(|save| on_disk(&save.scheme)).map(|save| save.path.as_path());
         if options.unlock && !matches!(guarded, Some(None)) {
@@ -1260,7 +1292,7 @@ impl Workbench {
         let target_model = self.editors.model("file", &target).expect("opened above");
         let Some(before) = SaveAsTarget::capture(target_model) else { return saved_already(false) };
         let save = Rc::new(SaveAs {
-            scheme: scheme.to_owned(), path: path.to_owned(), source_tab, source, version, draft, target: target.clone(), destination, staged,
+            scheme: scheme.to_owned(), path: path.to_owned(), source_tab, source, version, draft, target: target.clone(), destination: destination.map(Arc::new), staged,
             file: Rc::downgrade(&target_model.model), file_version: Cell::new(target_model.text_model().version_id),
             before, rejected: Cell::new(false),
         });

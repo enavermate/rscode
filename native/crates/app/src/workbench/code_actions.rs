@@ -1179,7 +1179,7 @@ async fn apply_code_action_edit(workbench: &gpui::WeakEntity<Workbench>, edit: V
     if edit["edits"].as_array().is_none_or(Vec::is_empty) {
         return false;
     }
-    match super::rename::apply_workspace_edit(workbench, cx, &edit, Some(title), guard).await {
+    match super::rename::apply_workspace_edit(workbench, cx, &edit, Some(title), guard.map(|guard| (guard, window))).await {
         Ok(()) => true,
         Err(error) => {
             eprintln!("code action: {error}");

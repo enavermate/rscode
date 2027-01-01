@@ -200,6 +200,32 @@ fn a_changed_destination_unblocks_peer_undo_or_redo_before_the_save_replies() {
 }
 
 #[test]
+fn resuming_redo_after_superseding_its_only_staged_reference_keeps_both_new_edits() {
+    let mut service = UndoRedoService::default();
+    let batch = service.push("batch".into(), resources(&["a", "b"]), 0, 0, false, element("batch"));
+    assert_eq!(undo(&mut service, "a"), ["undo batch"]);
+    service.set_elements_valid_flag("a", false, |_| true);
+    let Next::Prepare(preparing) = service.redo("b") else { panic!("expected a missing model") };
+
+    let save = service.stage_snapshot("a").unwrap();
+    let changed = std::rc::Rc::new(std::cell::Cell::new(false));
+    let current = changed.clone();
+    service.watch_staged_revision(&save, move || current.get());
+    service.push("stage".into(), resources(&["a"]), 0, 0, false, element("stage"));
+    service.push("peer".into(), resources(&["b"]), 0, 0, false, element("peer"));
+    service.push("newer".into(), resources(&["a"]), 0, 0, false, element("newer"));
+    changed.set(true);
+    assert!(service.elements.contains_key(&batch), "only the Save As reservation still owns the redo");
+
+    assert!(matches!(service.prepared(preparing), Next::Done));
+    assert!(!service.elements.contains_key(&batch));
+    assert!(!service.restore_staged_snapshot(&save));
+    service.finish_staging(&save);
+    assert_eq!(undo(&mut service, "a"), ["undo newer"]);
+    assert_eq!(undo(&mut service, "b"), ["undo peer"]);
+}
+
+#[test]
 fn a_pending_undo_this_file_cannot_split_a_staged_past_without_redo() {
     let mut service = UndoRedoService::default();
     let split = TestElement { name: "both", parts: vec![("a", "first"), ("b", "second")] };

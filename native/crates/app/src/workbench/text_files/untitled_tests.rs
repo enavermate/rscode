@@ -630,6 +630,200 @@ fn fix_all_insert(resource: &Value, text: &str) -> Value {
     } })
 }
 
+fn pending_create_listener(s: &mut Untitled<'_>, paths: &[&Path]) -> HostMessage {
+    s.cx.run_until_parked();
+    let mut operations = s.host.try_iter().filter(|message| {
+        message.files.is_some() || matches!(message.method, "$onWillRunFileOperation" | "$onDidRunFileOperation")
+    });
+    let request = operations.next().expect("wait for onWillCreateFiles");
+    assert_eq!(request.proxy, "ExtHostFileSystemEventService");
+    assert_eq!(request.method, "$onWillRunFileOperation");
+    assert!(request.cancellable);
+    assert_eq!(request.args[0], FileOperation::Create as u8);
+    let targets: Vec<_> = paths.iter().map(|path| json!({ "target": crate::editor::uri_value("file", path) })).collect();
+    assert_eq!(request.args[1], json!(targets));
+    assert!(operations.next().is_none(), "one request for the entire group, before any file job");
+    request
+}
+
+fn no_create_edits(s: &mut Untitled<'_>, paths: &[&Path]) {
+    pending_create_listener(s, paths).reply.unwrap().send(Ok(Value::Null)).unwrap();
+    s.cx.run_until_parked();
+}
+
+fn fix_all_create(action: HostMessage, path: &Path, after: Option<Value>) {
+    let mut edits = vec![json!({ "newResource": crate::editor::uri_value("file", path), "options": { "skipTrashBin": true } })];
+    edits.extend(after);
+    action.reply.unwrap().send(Ok(json!({ "actions": [{
+        "title": "Fix", "kind": "source.fixAll", "edit": { "edits": edits }
+    }] }))).unwrap();
+}
+
+fn reply_to_create(request: HostMessage, edits: Vec<Value>) {
+    request.reply.unwrap().send(Ok(json!({ "extensionNames": ["Creator"], "edit": { "edits": edits } }))).unwrap();
+}
+
+/// mainThreadFileSystemEventService.ts waits for confirmation and Refactor Preview
+/// outside the listener timeout, then applies the edit in the creation's undo group.
+#[gpui::test]
+fn save_as_approves_create_edits_before_the_file_job_and_undoes_the_whole_action(cx: &mut TestAppContext) {
+    let mut s = untitled("save-as-will-create", r#"{ "window.dialogStyle": "custom", "files.participants.timeout": 20 }"#, cx);
+    s.workbench.update(s.cx, |w, _| w.skip_dialogs = false);
+    let (source, target, side) = (s.dir.join("source.txt"), s.dir.join("saved.txt"), s.dir.join("side.txt"));
+    let (mut saved, action) = file_save_as_with_fix_all(&mut s, &source, &target);
+    let uri = action.args[1].clone();
+    fix_all_create(action, &side, Some(fix_all_insert(&uri, "after ")));
+    let will = pending_create_listener(&mut s, &[&side]);
+    assert_eq!(will.args[2].as_f64(), Some(20.0));
+    reply_to_create(will, vec![fix_all_insert(&uri, "listener ")]);
+    s.cx.run_until_parked();
+    s.cx.executor().advance_clock(Duration::from_millis(100));
+    s.cx.run_until_parked();
+    s.workbench.update(s.cx, |w, cx| {
+        assert!(w.dialogs[0].dialog.message.contains("Creator"));
+        assert_eq!(w.editors.model("file", &target).unwrap().document().lines[0], "changed");
+        w.close_custom_dialog(1, cx); // Show Preview
+    });
+    s.cx.run_until_parked();
+    s.workbench.update_in(s.cx, |w, window, _| assert_eq!(w.key_context(window)["refactorPreview.enabled"], json!(true)));
+    assert!(saved.try_recv().unwrap().is_none());
+    assert!(!s.host.try_iter().any(|message| message.files.is_some() || message.method == "$onDidRunFileOperation"));
+    s.run("refactorPreview.apply", vec![]);
+    let create = s.host.try_iter().find_map(|message| message.files).expect("approved edits precede the create");
+    s.read(|w| {
+        let file = w.editors.model("file", &target).unwrap();
+        assert_eq!(file.document().lines[0], "listener changed");
+        assert_eq!(file.text_model().undo_redo.borrow().last_label(&file.undo_key()), Some("Fix"));
+    });
+    assert!(!side.exists());
+    assert_eq!(std::fs::read(&target).unwrap(), b"before");
+    create.run(&mut Disk);
+    s.cx.run_until_parked();
+    let did = s.host.try_iter().find(|message| message.method == "$onDidRunFileOperation").unwrap();
+    assert_eq!(did.args[1][0]["target"], crate::editor::uri_value("file", &side));
+    assert_eq!(saved.try_recv().unwrap(), Some(true));
+    assert_eq!(std::fs::read(&target).unwrap(), b"after listener changed");
+    s.run("undo", vec![]);
+    let undo = s.host.try_iter().find_map(|message| message.files).expect("grouped Undo reaches the file");
+    undo.run(&mut Disk);
+    s.cx.run_until_parked();
+    assert!(!side.exists());
+    s.read(|w| assert_eq!(w.editors.model("file", &target).unwrap().document().lines[0], "changed"));
+}
+
+#[gpui::test]
+fn save_as_cancels_stale_create_listeners_before_editing_a_sibling_or_creating_a_file(cx: &mut TestAppContext) {
+    for case in ["canceled", "source", "destination", "replaced", "sibling", "alias", "pending", "nested", "cell"] {
+        let mut s = untitled(&format!("save-as-create-{case}"), "{}", cx);
+        let (source, target, side) = (s.dir.join("source.txt"), s.dir.join("saved.txt"), s.dir.join("side.txt"));
+        let sibling = s.dir.join("sibling.txt");
+        std::fs::write(&sibling, "sibling").unwrap();
+        s.workbench.update_in(s.cx, |w, window, cx| w.open_file(sibling.clone(), true, window, cx));
+        let (mut saved, action) = file_save_as_with_fix_all(&mut s, &source, &target);
+        fix_all_create(action, &side, None);
+        let will = pending_create_listener(&mut s, &[&side]);
+        let mut edits = vec![fix_all_insert(&crate::editor::uri_value("file", &sibling), "unexpected ")];
+        match case {
+            "replaced" => {
+                let stamp = std::fs::metadata(&target).unwrap().modified().unwrap();
+                std::fs::rename(&target, s.dir.join("previous.txt")).unwrap();
+                std::fs::write(&target, "newest").unwrap();
+                std::fs::File::options().write(true).open(&target).unwrap().set_modified(stamp).unwrap();
+            }
+            "source" | "destination" | "sibling" => {
+                let path = match case { "source" => &source, "destination" => &target, _ => &sibling };
+                s.workbench.update(s.cx, |w, cx| w.update_model("file", path, "independent", false, cx));
+            }
+            "alias" => {
+                let alias = s.dir.join("alias.txt");
+                std::fs::hard_link(&target, &alias).unwrap();
+                edits.push(fix_all_insert(&crate::editor::uri_value("file", &alias), "unexpected "));
+            }
+            "pending" => edits.push(fix_all_insert(&crate::editor::uri_value("file", &side), "unexpected ")),
+            "nested" => edits.push(json!({ "newResource": crate::editor::uri_value("file", &s.dir.join("nested.txt")) })),
+            "cell" => edits.push(json!({ "resource": crate::editor::uri_value("file", &sibling), "cellEdit": {} })),
+            _ => {}
+        }
+        if case == "canceled" { drop(will); } else { reply_to_create(will, edits); }
+        s.cx.run_until_parked();
+        assert!(!s.host.try_iter().any(|message| message.files.is_some() || message.method == "$onDidRunFileOperation"));
+        assert_eq!(saved.try_recv().unwrap(), Some(false), "{case}");
+        assert!(!side.exists() && !s.dir.join("nested.txt").exists());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), if case == "replaced" { "newest" } else { "before" });
+        s.read(|w| {
+            let source = w.editors.model("file", &source).unwrap();
+            assert!(source.is_dirty() && !w.save_as_pending("file", &target));
+            assert_eq!(source.document().lines[0], if case == "source" { "independent" } else { "changed" });
+            let other = w.editors.model("file", &sibling).unwrap();
+            assert_eq!(other.document().lines[0], if case == "sibling" { "independent" } else { "sibling" });
+            if case == "destination" {
+                assert_eq!(w.editors.model("file", &target).unwrap().document().lines[0], "independent");
+            }
+        });
+    }
+}
+
+#[gpui::test]
+fn save_as_skips_declined_create_edits_and_tracks_an_approved_sibling_through_the_action(cx: &mut TestAppContext) {
+    for case in ["decline", "shared", "added"] {
+        let decline = case == "decline";
+        let mut s = untitled(&format!("save-as-create-sibling-{case}"), r#"{ "window.dialogStyle": "custom" }"#, cx);
+        s.workbench.update(s.cx, |w, _| w.skip_dialogs = !decline);
+        let (source, target, side) = (s.dir.join("source.txt"), s.dir.join("saved.txt"), s.dir.join("side.txt"));
+        let sibling = s.dir.join("sibling.txt");
+        std::fs::write(&sibling, "sibling").unwrap();
+        let uri = crate::editor::uri_value("file", &sibling);
+        let (mut saved, action) = file_save_as_with_fix_all(&mut s, &source, &target);
+        fix_all_create(action, &side, (case != "added").then(|| fix_all_insert(&uri, "action ")));
+        let mut additional = fix_all_insert(&uri, "listener ");
+        additional["metadata"] = json!({ "label": "Update sibling", "needsConfirmation": true });
+        reply_to_create(pending_create_listener(&mut s, &[&side]), vec![additional]);
+        s.cx.run_until_parked();
+        if decline {
+            s.workbench.update(s.cx, |w, cx| {
+                assert_eq!(w.dialogs.len(), 1);
+                w.close_custom_dialog(1, cx); // Skip Changes
+            });
+            s.cx.run_until_parked();
+        }
+        let create = s.host.try_iter().find_map(|message| message.files).expect("the original create still runs");
+        create.run(&mut Disk);
+        s.cx.run_until_parked();
+        assert_eq!(saved.try_recv().unwrap(), Some(true));
+        assert_eq!(std::fs::read(&sibling).unwrap(), b"sibling");
+        s.read(|w| {
+            let other = w.editors.model("file", &sibling).unwrap();
+            assert!(other.is_dirty());
+            let expected = match case { "decline" => "action sibling", "shared" => "action listener sibling", _ => "listener sibling" };
+            assert_eq!(other.document().lines[0], expected);
+        });
+    }
+}
+
+#[gpui::test]
+fn save_as_disables_or_times_out_only_the_create_listener(cx: &mut TestAppContext) {
+    for millis in [0, 20] {
+        let settings = json!({ "files.participants.timeout": millis }).to_string();
+        let mut s = untitled(&format!("save-as-create-timeout-{millis}"), &settings, cx);
+        let (source, target, side) = (s.dir.join("source.txt"), s.dir.join("saved.txt"), s.dir.join("side.txt"));
+        let (mut saved, action) = file_save_as_with_fix_all(&mut s, &source, &target);
+        fix_all_create(action, &side, None);
+        if millis > 0 {
+            let will = pending_create_listener(&mut s, &[&side]);
+            s.cx.executor().advance_clock(Duration::from_millis(30));
+            s.cx.run_until_parked();
+            assert!(will.reply.unwrap().is_canceled());
+        } else {
+            s.cx.run_until_parked();
+        }
+        let job = s.host.try_iter().find(|m| m.files.is_some() || m.method == "$onWillRunFileOperation").unwrap();
+        job.files.expect("the original create still runs").run(&mut Disk);
+        s.cx.run_until_parked();
+        assert_eq!(saved.try_recv().unwrap(), Some(true));
+        assert!(side.exists());
+    }
+}
+
 /// saveParticipants.ts `applyOnSaveActions` awaits the ordered workspace edit, including file operations.
 #[gpui::test]
 fn save_as_applies_fix_all_text_and_file_operations_in_one_undo_group(cx: &mut TestAppContext) {
@@ -643,7 +837,7 @@ fn save_as_applies_fix_all_text_and_file_operations_in_one_undo_group(cx: &mut T
             fix_all_insert(&action.args[1], "second ")
         ] }
     }] }))).unwrap();
-    s.cx.run_until_parked();
+    no_create_edits(&mut s, &[&side]);
     let create = s.host.try_iter().find_map(|m| m.files).expect("create the side file");
     assert!(saved.try_recv().unwrap().is_none());
     assert_eq!(std::fs::read(&target).unwrap(), b"before");
@@ -678,7 +872,7 @@ fn save_with_grouped_side_file(s: &mut Untitled<'_>) -> PathBuf {
             fix_all_insert(&action.args[1], "inserted ")
         ] }
     }] }))).unwrap();
-    s.cx.run_until_parked();
+    no_create_edits(s, &[&side]);
     let create = s.host.try_iter().find_map(|m| m.files).expect("create the empty side file");
     create.run(&mut Disk);
     s.cx.run_until_parked();
@@ -872,7 +1066,7 @@ fn save_as_keeps_the_first_create_undo_when_a_competing_link_blocks_the_second(c
             { "newResource": crate::editor::uri_value("file", &second) }
         ] }
     }] }))).unwrap();
-    s.cx.run_until_parked();
+    no_create_edits(&mut s, &[&first, &second]);
     let create = s.host.try_iter().find_map(|m| m.files).expect("first create");
     create.run(&mut files::disk::Disk);
     s.cx.run_until_parked();
@@ -912,7 +1106,7 @@ fn save_as_rechecks_an_unopened_text_edit_after_a_file_reply(cx: &mut TestAppCon
                 fix_all_insert(&crate::editor::uri_value("file", path), "inserted")
             ] }
         }] }))).unwrap();
-        s.cx.run_until_parked();
+        no_create_edits(&mut s, &[&side]);
         let create = s.host.try_iter().find_map(|m| m.files).expect("side file create");
         if case == "linked" {
             std::fs::remove_file(&other).unwrap();
@@ -952,7 +1146,7 @@ fn save_as_preserves_a_dirty_side_model_opened_while_create_was_queued(cx: &mut 
             fix_all_insert(&action.args[1], "unexpected ")
         ] }
     }] }))).unwrap();
-    s.cx.run_until_parked();
+    no_create_edits(&mut s, &[&side]);
     let create = s.host.try_iter().find_map(|m| m.files).expect("side file create");
     std::fs::write(&side, "original side").unwrap();
     s.workbench.update_in(s.cx, |w, window, cx| {
@@ -1035,7 +1229,7 @@ fn save_as_refuses_a_replaced_destination_or_new_source_alias_after_a_side_file_
                 { "newResource": crate::editor::uri_value("file", &side) }
             ] }
         }] }))).unwrap();
-        s.cx.run_until_parked();
+        no_create_edits(&mut s, &[&side]);
         let create = s.host.try_iter().find_map(|m| m.files).expect("save is waiting for the side file");
         let other = s.dir.join("other.txt");
         let (replace, link) = match case {
@@ -1114,7 +1308,7 @@ fn save_as_stops_after_a_failed_file_edit_or_a_concurrent_change_to_either_model
                 fix_all_insert(&action.args[1], "unexpected ")
             ] }
         }] }))).unwrap();
-        s.cx.run_until_parked();
+        no_create_edits(&mut s, &[&side]);
         let create = s.host.try_iter().find_map(|m| m.files).expect("the file operation is pending");
         match case {
             "cancelled" => drop(create),

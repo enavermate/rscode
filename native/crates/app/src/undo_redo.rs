@@ -680,7 +680,9 @@ impl<E: Split> UndoRedoService<E> {
         if self.workspace_staged(id, snapshot) {
             return Some(Next::Done);
         }
-        let element = &self.elements[&id];
+        // Releasing a superseded Save As can drop the last reference to the
+        // redo element while preparation is waiting for a model.
+        let Some(element) = self.elements.get(&id) else { return Some(Next::Done) };
         let Kind::Workspace { removed, invalidated } = &element.kind else { unreachable!("a resource element is not checked across files") };
         let label = element.label.as_str();
         let unavailable = if removed.is_empty() && check_invalidated { invalidated } else { removed };
