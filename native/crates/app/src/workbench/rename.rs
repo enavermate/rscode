@@ -1,7 +1,11 @@
 //! rename.ts and renameWidget.ts: F2 asks the providers where the symbol at the cursor is (`prepareRename`), shows the
 //! rename input over it, and applies the providers' workspace edit for the typed name.
 
+use std::collections::HashSet;
+use std::path::PathBuf;
+
 use exthost::main_thread_bulk_edits::{EditKind, file_edit, kind};
+use files::operations::ExclusiveCreate;
 use futures::channel::oneshot;
 use gpui::{AnyElement, AsyncApp, BoxShadow, Context, FocusHandle, Task, WeakEntity, Window, deferred, div, point, prelude::*, px};
 use serde_json::{Value, json};
@@ -9,6 +13,7 @@ use serde_json::{Value, json};
 use super::Workbench;
 use super::editor_message::{MessagePart, horizontal_in_page};
 use super::input_box_view::{InputId, InputLook, InputView};
+use super::text_files::{SaveActionModels, SaveGuard};
 use crate::commands::{Outcome, error_value};
 use crate::editor::{OpenEditor, Position, VerticalReveal, char_column, utf16_column};
 use crate::host_sync::FileJob;
@@ -327,7 +332,7 @@ impl Workbench {
                 },
                 Some(Outcome::Ready(Err(_))) => return,
             };
-            if let Err(error) = apply_workspace_edit(&workbench, cx, &edit, Some(&label)).await {
+            if let Err(error) = apply_workspace_edit(&workbench, cx, &edit, Some(&label), None).await {
                 eprintln!("rename: {error}");
                 let _ = workbench.update(cx, |workbench, _| workbench.notify_error(crate::nls::localize_key(Some("vs/editor/contrib/rename/browser/rename#rename.failedApply"), "Rename failed to apply edits")));
             }
@@ -480,25 +485,173 @@ impl Workbench {
 }
 
 /// `BulkEdit.perform` for an edit the workbench holds: consecutive edits of one kind run together in the workspace
-/// edit's order, all in one undo group; the file edits run on the host thread with the extension host's participants.
+/// edit's order, all in one undo group. Guarded creates run individually so a
+/// later failure cannot discard the inverse of an earlier successful create.
 /// The text edits' undo element is `label`, "Workspace Edit" without one.
-pub(super) async fn apply_workspace_edit(workbench: &WeakEntity<Workbench>, cx: &mut AsyncApp, dto: &Value, label: Option<&str>) -> Result<(), String> {
+pub(super) async fn apply_workspace_edit(workbench: &WeakEntity<Workbench>, cx: &mut AsyncApp, dto: &Value, label: Option<&str>, guard: Option<&SaveGuard>) -> Result<(), String> {
     let undo_group = files::operations::new_undo_group();
     let edits = dto["edits"].as_array().map(Vec::as_slice).unwrap_or_default();
     let message = |error: Value| error["message"].as_str().unwrap_or_default().to_owned();
-    for group in edits.chunk_by(|a, b| kind(a) == kind(b)) {
-        match kind(&group[0]) {
-            EditKind::Text => workbench.update(cx, |workbench, cx| workbench.apply_workspace_text_edits(&json!(group), &Value::Null, undo_group, label, cx)).map_err(|error| error.to_string())?.map(drop).map_err(message)?,
-            EditKind::Cell => workbench.update(cx, |workbench, cx| workbench.apply_workspace_cell_edits(group, undo_group, cx)).map_err(|error| error.to_string())?.map(drop).map_err(message)?,
-            EditKind::File => {
-                let file_edits = group.iter().map(file_edit).collect::<files::Result<Vec<_>>>().map_err(|error| error.message)?;
-                let receiver = workbench.update(cx, |workbench, _| workbench.host.run_files(FileJob::Apply(file_edits, Some(undo_group)))).map_err(|error| error.to_string())?;
-                let undo = receiver.await.map_err(|_| "Canceled".to_owned())?.map_err(|error| error.message)?;
-                workbench.update(cx, |workbench, _| workbench.push_file_undo(undo)).map_err(|error| error.to_string())?;
+    let mut creates = Vec::new();
+    let mut models = SaveActionModels::default();
+    if let Some(guard) = guard {
+        for edit in edits.iter().filter(|edit| kind(edit) == EditKind::File) {
+            let file = file_edit(edit).map_err(|error| error.message)?;
+            let Some(create) = ExclusiveCreate::from_edit(file) else { return Err("Canceled".to_owned()) };
+            if edit["newResource"]["fragment"].as_str().is_some_and(|fragment| !fragment.is_empty()) {
+                return Err("Canceled".to_owned());
             }
+            creates.push(create);
+        }
+        let text = edited_files(guard, edits)?;
+        if !text.is_empty() {
+            models = workbench.update(cx, |w, _| SaveActionModels::capture(w, &text)).map_err(|error| error.to_string())?;
+        }
+        let paths = creates.iter().map(ExclusiveCreate::path).collect::<Vec<_>>();
+        if !guard.check_side_files(text, paths, cx).await {
+            return Err("Canceled".to_owned());
+        }
+        // Check all live models after disk preflight, before the first change.
+        let allowed = workbench.update(cx, |w, _| {
+            guard.is_current(w) && models.is_current(w) && creates.iter().all(|create| guard.allows_create(w, &create.path()))
+                && edits.iter().all(|edit| allowed_in_save(guard, w, edit))
+        }).map_err(|error| error.to_string())?;
+        if !allowed { return Err("Canceled".to_owned()) }
+    }
+    let mut creates = creates.into_iter();
+    let mut after_create = false;
+    for group in edits.chunk_by(|a, b| kind(a) == kind(b)) {
+        if let Some(guard) = guard {
+            if kind(&group[0]) == EditKind::File {
+                for _ in group {
+                    let create = creates.next().expect("preflight prepared every file edit");
+                    create_in_save(workbench, cx, guard, &models, create, undo_group).await?;
+                }
+                after_create = true;
+                continue;
+            }
+            let paths = edited_files(guard, group)?;
+            // A side file may now be a link to one of the protected models.
+            if after_create && !guard.check_side_files(paths.clone(), Vec::new(), cx).await {
+                return Err("Canceled".to_owned());
+            }
+            if !paths.is_empty() && kind(&group[0]) == EditKind::Text {
+                load_save_text(workbench, cx, guard, &mut models, paths).await?;
+            }
+        }
+        let job = workbench.update(cx, |w, cx| {
+            if let Some(guard) = guard && (!guard.is_current(w) || !models.is_current(w) || !group.iter().all(|edit| allowed_in_save(guard, w, edit))) {
+                return Err("Canceled".to_owned());
+            }
+            match kind(&group[0]) {
+                EditKind::Text => {
+                    let batch;
+                    let text = if group.len() == edits.len() {
+                        &dto["edits"]
+                    } else {
+                        batch = json!(group);
+                        &batch
+                    };
+                    w.apply_workspace_text_edits(text, &Value::Null, undo_group, label, cx).map_err(message)?;
+                    if let Some(guard) = guard {
+                        guard.changed(w);
+                        models.changed(w);
+                    }
+                }
+                EditKind::Cell => {
+                    w.apply_workspace_cell_edits(group, undo_group, cx).map_err(message)?;
+                }
+                EditKind::File => {
+                    let files = group.iter().map(file_edit).collect::<files::Result<Vec<_>>>().map_err(|error| error.message)?;
+                    return Ok(Some(w.host.run_files(FileJob::Apply(files, Some(undo_group)))));
+                }
+            }
+            Ok(None)
+        }).map_err(|error| error.to_string())??;
+        if let Some(receiver) = job {
+            let undo = receiver.await.map_err(|_| "Canceled".to_owned())?.map_err(|error| error.message)?;
+            workbench.update(cx, |w, _| w.push_file_undo(undo)).map_err(|error| error.to_string())?;
         }
     }
     Ok(())
+}
+
+/// Keep the same resource identity as bulk_text_edits. The user-data provider
+/// also writes on disk but drops the query that is part of the model's key.
+fn edited_files(guard: &SaveGuard, edits: &[Value]) -> Result<HashSet<PathBuf>, String> {
+    let mut paths = HashSet::new();
+    for edit in edits.iter().filter(|edit| kind(edit) != EditKind::File) {
+        let uri = &edit["resource"];
+        let (scheme, path) = super::host_requests::uri_parts(uri).map_err(|_| "Canceled".to_owned())?;
+        // Only a closing draft tracks an untitled model across waits. The
+        // normal Save As side-model guard only follows local file revisions.
+        if matches!(guard, SaveGuard::Close(_)) && scheme == "untitled" { continue }
+        if scheme != "file" || ["authority", "query", "fragment"].iter().any(|key| uri[*key].as_str().is_some_and(|value| !value.is_empty())) {
+            return Err("Canceled".to_owned());
+        }
+        if !guard.is_destination(&path) { paths.insert(path); }
+    }
+    Ok(paths)
+}
+
+/// Bulk text edits otherwise resolve missing models synchronously. Read a side
+/// file only at its turn in the action, which can be after a create of that file.
+async fn load_save_text(workbench: &WeakEntity<Workbench>, cx: &mut AsyncApp, guard: &SaveGuard, models: &mut SaveActionModels, paths: HashSet<PathBuf>) -> Result<(), String> {
+    let missing = models.missing(&paths);
+    if missing.is_empty() { return Ok(()) }
+    let reads = cx.background_executor().spawn(async move {
+        missing.into_iter().map(|path| {
+            let read = super::text_files::read_with_stat(&path);
+            (path, read)
+        }).collect::<Vec<_>>()
+    }).await;
+    if !guard.check_side_files(paths, Vec::new(), cx).await { return Err("Canceled".to_owned()) }
+    workbench.update(cx, |w, cx| {
+        if !guard.is_current(w) || !models.is_current(w) || reads.iter().any(|(path, _)| !guard.allows_text_edit(w, "file", path)) {
+            return Err("Canceled".to_owned());
+        }
+        for (path, read) in reads {
+            w.open_read_model("file", &path, read, cx).map_err(|error| error["message"].as_str().unwrap_or_default().to_owned())?;
+        }
+        models.changed(w);
+        Ok(())
+    }).map_err(|error| error.to_string())?
+}
+
+async fn create_in_save(workbench: &WeakEntity<Workbench>, cx: &mut AsyncApp, guard: &SaveGuard, models: &SaveActionModels, create: ExclusiveCreate, group: u64) -> Result<(), String> {
+    let path = create.path();
+    let receiver = workbench.update(cx, |w, _| {
+        if !guard.is_current(w) || !models.is_current(w) || !guard.allows_create(w, &path) { return None }
+        let (reply, receiver) = oneshot::channel();
+        drop(w.host.run_files(FileJob::CreateExclusive(Box::new(create), group, reply)));
+        Some(receiver)
+    }).map_err(|error| error.to_string())?.ok_or_else(|| "Canceled".to_owned())?;
+    let files::operations::CreatedFile { undo, written } = receiver.await.map_err(|_| "Canceled".to_owned())?.map_err(|error| error.message)?;
+    // Even a failed write or a stale save must leave the creation undoable.
+    let current = workbench.update(cx, |w, _| {
+        w.push_file_undo(undo);
+        if written.is_ok() {
+            // Report the create to extensions without reloading any live side model.
+            w.host.send("ExtHostFileSystemEventService", "$onDidRunFileOperation", vec![
+                json!(files::operations::FileOperation::Create as u8), json!([{ "target": crate::editor::uri_value("file", &path) }]),
+            ]);
+        }
+        guard.is_current(w) && models.is_current(w) && guard.allows_create(w, &path)
+    }).map_err(|error| error.to_string())?;
+    if !current { return Err("Canceled".to_owned()) }
+    written.map_err(|error| error.message)
+}
+
+fn allowed_in_save(guard: &SaveGuard, w: &Workbench, edit: &Value) -> bool {
+    use super::host_requests::uri_parts;
+    match kind(edit) {
+        EditKind::Text => edit["textEdit"].is_object()
+            && (edit["textEdit"]["insertAsSnippet"] != true || guard.allows_interactive_edits())
+            && uri_parts(&edit["resource"]).is_ok_and(|(scheme, path)| guard.allows_text_edit(w, scheme, &path)),
+        EditKind::Cell => matches!(guard, SaveGuard::SaveAs(_)) && edit["cellEdit"].is_object()
+            && uri_parts(&edit["resource"]).is_ok_and(|(scheme, path)| !w.save_as_pending(scheme, &path) && guard.allows_text_edit(w, scheme, &path)),
+        EditKind::File => matches!(guard, SaveGuard::SaveAs(_)), // Checked as an ExclusiveCreate.
+    }
 }
 
 /// `IPosition` with a 1-based UTF-16 column.

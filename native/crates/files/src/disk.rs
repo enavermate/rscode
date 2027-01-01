@@ -60,10 +60,65 @@ fn windows_errno(err: &std::io::Error) -> Option<i32> {
 /// The resource's path, refused as diskFileSystemProvider.ts `toFileSystemProviderError` reports Node's
 /// `ERR_UNC_HOST_NOT_ALLOWED` when its UNC host is not allowed. On Windows its `fsPath`: an extension's `URI.file`
 /// is `/c:/a` or has an authority, the port's own resources hold the path as opened, and `fsPath` reads both.
-fn path(resource: &Resource) -> Result<PathBuf> {
+pub(crate) fn path(resource: &Resource) -> Result<PathBuf> {
     let path = fs_path(resource);
     crate::unc::check_unc_access(&path).map_err(|err| provider_error(UNKNOWN, crate::unc::provider_message(&err)))?;
     Ok(path)
+}
+
+/// The identity and etag of an actual open file. A replacement can have the
+/// same length and modification time, or even an earlier one.
+#[derive(Debug, PartialEq, Eq)]
+pub struct FileRevision {
+    #[cfg(unix)]
+    identity: (u64, u64),
+    #[cfg(windows)]
+    identity: same_file::Handle,
+    pub modified: SystemTime,
+    pub size: u64,
+}
+
+impl FileRevision {
+    pub fn from_file(file: &std::fs::File) -> std::io::Result<Self> {
+        let metadata = file.metadata()?;
+        if !metadata.is_file() { return Err(ErrorKind::InvalidInput.into()) }
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            (metadata.dev(), metadata.ino())
+        };
+        #[cfg(windows)]
+        let identity = same_file::Handle::from_file(file.try_clone()?)?;
+        Ok(Self { identity, modified: metadata.modified()?, size: metadata.len() })
+    }
+
+    pub fn same_file(&self, path: &Path) -> std::io::Result<bool> {
+        crate::unc::check_unc_access(path)?;
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = std::fs::metadata(path)?;
+            (metadata.dev(), metadata.ino())
+        };
+        #[cfg(windows)]
+        let identity = same_file::Handle::from_path(path)?;
+        Ok(self.identity == identity)
+    }
+}
+
+/// Follow a file symlink, without truncating or creating its target. A pipe
+/// substituted between selecting the file and opening it must never block.
+pub fn open_regular(path: &Path, write: bool) -> std::io::Result<std::fs::File> {
+    crate::unc::check_unc_access(path)?;
+    if !std::fs::metadata(path)?.is_file() { return Err(ErrorKind::InvalidInput.into()) }
+    let mut options = std::fs::File::options();
+    options.read(!write).write(write);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(O_NONBLOCK);
+    }
+    options.open(path)
 }
 
 /// `SymlinkSupport.stat`: follows a link and marks it; `ctime` is the birth time.

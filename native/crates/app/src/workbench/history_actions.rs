@@ -245,16 +245,23 @@ impl Workbench {
     /// `reopenLastClosedEditor`: the last closed editor not open in the active group, pinned, at its old index.
     fn reopen_closed_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         while let Some(closed) = self.history.closed.pop() {
-            if !closed.path.exists() { continue }
-            let group = if closed.group != self.editors.id && self.groups_in_grid_order().contains(&closed.group) { closed.group } else { self.editors.id };
-            let identical = closed.scheme == "file" && closed.secondary.as_ref() == Some(&closed.path);
-            // A plain file and a side by side input of that file can coexist in one group.
-            if self.editors.group_tabs(group).0.iter().any(|tab| {
-                tab.document().is_on_disk(&closed.scheme, &closed.path) && self.editors.identical_secondary(tab).is_some() == identical
-            }) {
-                continue;
+            // `doReopenLastClosedEditor` checks activeGroup.contains before choosing
+            // where to open. SideBySideEditorInput.matches compares both resources.
+            let contains = |group| self.editors.group_tabs(group).0.iter().any(|tab| {
+                if !tab.document().is_on_disk(&closed.scheme, &closed.path) { return false }
+                let side = self.editors.side_by_sides.get(&tab.model_id).and_then(|side| self.editors.group_active_tab(*side));
+                match (closed.secondary.as_deref(), side) {
+                    (None, None) => true,
+                    (Some(path), Some(side)) => side.document().path == path,
+                    _ => false,
+                }
+            });
+            if contains(self.editors.id) || !closed.path.exists() { continue }
+            if closed.group != self.editors.id && self.groups_in_grid_order().contains(&closed.group) {
+                if contains(closed.group) { continue }
+                self.focus_group(closed.group, window, cx);
             }
-            if group != self.editors.id { self.focus_group(group, window, cx); }
+            let identical = closed.scheme == "file" && closed.secondary.as_ref() == Some(&closed.path);
             if let Some(index) = self.editors.find(&closed.scheme, &closed.path) {
                 let model = self.editors.editors[index].model.clone();
                 self.editors.open_shared_model(model);

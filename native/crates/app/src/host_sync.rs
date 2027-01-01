@@ -53,6 +53,7 @@ pub type ExtensionsReply = oneshot::Sender<Result<Vec<ScannedExtension>, String>
 pub enum FileJob {
     /// The edits in the given undo group, else a new one.
     Apply(Vec<FileEdit>, Option<u64>),
+    CreateExclusive(Box<operations::ExclusiveCreate>, u64, oneshot::Sender<files::Result<operations::CreatedFile>>),
     Reverse(FileUndo),
     Write(files::Resource, Vec<u8>),
     Read(files::Resource, oneshot::Sender<files::Result<Vec<u8>>>),
@@ -76,6 +77,12 @@ impl FileWork {
     pub fn run(self, fs: &mut impl WorkingCopyFiles) {
         let result = match self.job {
             FileJob::Apply(edits, undo_group) => operations::apply(fs, edits, undo_group),
+            FileJob::CreateExclusive(create, group, reply) => {
+                if !reply.is_canceled() {
+                    let _ = reply.send(create.run(fs, group));
+                }
+                return;
+            }
             FileJob::Reverse(mut undo) => undo.reverse(fs).map(|()| undo),
             FileJob::Write(resource, bytes) => files::write_file(fs, &resource, &bytes).map(|()| FileUndo::default()),
             FileJob::Read(resource, bytes) => {
@@ -757,7 +764,11 @@ impl HostSync {
         let (reply, receiver) = oneshot::channel();
         let message = HostMessage { proxy: "", method: "", args: Vec::new(), reply: None, cancellable: false, files: Some(FileWork { job, reply }), extensions: None };
         if let Err(unsent) = self.sender.send(message) {
-            unsent.0.files.expect("the message carries file work").run(&mut files::disk::Disk);
+            let work = unsent.0.files.expect("the message carries file work");
+            // A guarded save must stop with the session, never create on the UI thread.
+            if !matches!(work.job, FileJob::CreateExclusive(..)) {
+                work.run(&mut files::disk::Disk);
+            }
         }
         receiver
     }
@@ -1135,7 +1146,7 @@ mod tests {
         let (sender, receiver) = channel();
         let mut sync = HostSync::new(sender);
         let mut group = EditorGroup::default();
-        group.viewport = Viewport { width: 400., height: 360., char_width: 7.2, line_height: 18., sticky_scroll_lines: 5, top_whitespace: 0., stop_rendering_line_after: None, vertical_scrollbar_width: 14., horizontal_scrollbar_height: 12., scroll_beyond_last_line: true };
+        group.viewport = Viewport { width: 400., height: 360., char_width: 7.2, line_height: 18., sticky_scroll_lines: 5, surrounding_lines: (0, false), top_whitespace: 0., stop_rendering_line_after: None, vertical_scrollbar_width: 14., horizontal_scrollbar_height: 12., scroll_beyond_last_line: true };
 
         group.open(document("/w/a b.txt", "plaintext"), false);
         sync.send_changes(&group, &|editor| options(editor, &crate::default_settings().lock().unwrap(), 1), &|_| false);

@@ -194,6 +194,72 @@ fn rename_undo_and_redo_skip_participants() {
     assert_eq!(fs.events.len(), 4);
 }
 
+#[test]
+fn exclusive_create_undo_checks_identity_and_redo_preserves_the_original_bytes() {
+    let dir = std::env::temp_dir().join(format!("files-test-exclusive-undo-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    let (path, moved) = (dir.join("side"), dir.join("moved"));
+    let options = FileEditOptions { skip_trash_bin: Some(true), ..FileEditOptions::default() };
+    let create = ExclusiveCreate::from_edit(FileEdit::Create {
+        new: Resource::from_fs_path(&path), options, contents: Some(vec![0, 128, 255]),
+    }).unwrap();
+    let group = new_undo_group();
+    let mut fs = crate::disk::Disk;
+    let CreatedFile { mut undo, written } = create.run(&mut fs, group).unwrap();
+    written.unwrap();
+    // A different file can have exactly the same bytes and etag.
+    let stamp = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let write = |bytes: [u8; 3]| {
+        std::fs::write(&path, bytes).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(stamp).unwrap();
+    };
+    std::fs::rename(&path, &moved).unwrap();
+    write([0, 128, 255]);
+    assert!(undo.reverse(&mut fs).is_err());
+    assert!(path.exists());
+    std::fs::remove_file(&path).unwrap();
+    std::fs::rename(&moved, &path).unwrap();
+    // An in-place edit can also preserve both the identity and the etag.
+    write([1, 128, 255]);
+    assert!(undo.reverse(&mut fs).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), [1, 128, 255]);
+    write([0, 128, 255]);
+    undo.reverse(&mut fs).unwrap();
+    assert!(!path.exists());
+    std::fs::write(&path, "competing file").unwrap();
+    assert!(undo.reverse(&mut fs).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"competing file");
+    std::fs::remove_file(&path).unwrap();
+    undo.reverse(&mut fs).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), [0, 128, 255]);
+    assert_eq!(undo.group, group);
+    undo.reverse(&mut fs).unwrap();
+    assert!(!path.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A dangling link reports exists() == false. Only the exclusive open prevents
+/// writing through one installed after the workbench checked the new resource.
+#[cfg(unix)]
+#[test]
+fn exclusive_create_refuses_a_late_dangling_link() {
+    let dir = std::env::temp_dir().join(format!("files-test-exclusive-create-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    let (side, target) = (dir.join("side"), dir.join("target"));
+    let create = ExclusiveCreate::from_edit(FileEdit::Create {
+        new: Resource::from_fs_path(&side), options: FileEditOptions::default(), contents: Some(b"new".to_vec()),
+    }).unwrap();
+    std::os::unix::fs::symlink(&target, &side).unwrap();
+    let mut fs = Recorder::default();
+    let Err(error) = create.run(&mut fs, new_undo_group()) else { panic!("followed a competing link") };
+    assert_eq!(crate::provider_code(&error), crate::FILE_EXISTS);
+    assert!(!target.exists());
+    assert!(fs.events.is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// `ignoreIfExists` without `overwrite` skips a create whose target exists; consecutive edits of a kind form one group.
 #[test]
 fn create_skips_existing_targets_and_groups_by_kind() {

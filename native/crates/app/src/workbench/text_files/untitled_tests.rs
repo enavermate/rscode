@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use exthost::scan::scan_extension;
+use files::operations::{FileOperation, SourceTarget, UndoInfo, WorkingCopyFiles};
+use files::{FileSystem, Resource, disk::Disk};
 use gpui::{TestAppContext, VisualTestContext};
 use serde_json::{Value, json};
 
@@ -606,6 +608,547 @@ fn organize_imports_via_command(s: &mut Untitled<'_>) {
     });
 }
 
+fn file_save_as_with_fix_all(s: &mut Untitled<'_>, source: &Path, target: &Path) -> (futures::channel::oneshot::Receiver<bool>, HostMessage) {
+    std::fs::write(source, "original").unwrap();
+    std::fs::write(target, "before").unwrap();
+    s.workbench.update_in(s.cx, |w, window, cx| {
+        w.open_file(source.to_owned(), true, window, cx);
+        w.update_model("file", source, "changed", false, cx);
+        w.update_user_setting("editor.codeActionsOnSave", json!({ "source.fixAll": "explicit" }));
+        w.language_features.register("$registerCodeActionSupport", vec![json!(7), json!("*"), json!({}), json!("test"), json!("test.ext"), json!(true)]);
+    });
+    let save = s.workbench.update(s.cx, |w, cx| w.do_save_as("file", source, target.to_owned(), Default::default(), cx));
+    s.cx.run_until_parked();
+    let action = s.host.try_iter().find(|m| m.method == "$provideCodeActions" && m.args[3]["only"] == "source.fixAll").unwrap();
+    assert_eq!(action.args[1], crate::editor::uri_value("file", target));
+    (save, action)
+}
+
+fn fix_all_insert(resource: &Value, text: &str) -> Value {
+    json!({ "resource": resource, "textEdit": {
+        "range": { "startLineNumber": 1, "startColumn": 1, "endLineNumber": 1, "endColumn": 1 }, "text": text
+    } })
+}
+
+/// saveParticipants.ts `applyOnSaveActions` awaits the ordered workspace edit, including file operations.
+#[gpui::test]
+fn save_as_applies_fix_all_text_and_file_operations_in_one_undo_group(cx: &mut TestAppContext) {
+    let mut s = untitled("save-as-fix-all", "{}", cx);
+    let (source, target, side) = (s.dir.join("source.txt"), s.dir.join("saved.txt"), s.dir.join("side.txt"));
+    let (mut saved, action) = file_save_as_with_fix_all(&mut s, &source, &target);
+    action.reply.unwrap().send(Ok(json!({ "actions": [{
+        "title": "Fix", "kind": "source.fixAll", "edit": { "edits": [
+            fix_all_insert(&action.args[1], "first "),
+            { "newResource": crate::editor::uri_value("file", &side), "options": { "skipTrashBin": true } },
+            fix_all_insert(&action.args[1], "second ")
+        ] }
+    }] }))).unwrap();
+    s.cx.run_until_parked();
+    let create = s.host.try_iter().find_map(|m| m.files).expect("create the side file");
+    assert!(saved.try_recv().unwrap().is_none());
+    assert_eq!(std::fs::read(&target).unwrap(), b"before");
+    s.read(|w| assert_eq!(w.editors.model("file", &target).unwrap().document().lines[0], "first changed"));
+    create.run(&mut files::disk::Disk);
+    s.cx.run_until_parked();
+    assert_eq!(saved.try_recv().unwrap(), Some(true));
+    let event = s.host.try_iter().find(|message| message.method == "$onDidRunFileOperation").unwrap();
+    assert_eq!(event.args[0], 0);
+    assert_eq!(event.args[1][0]["target"], crate::editor::uri_value("file", &side));
+    assert!(side.exists());
+    assert_eq!(std::fs::read(&source).unwrap(), b"original");
+    assert_eq!(std::fs::read(&target).unwrap(), b"second first changed");
+    s.run("undo", vec![]);
+    let undo = s.host.try_iter().find_map(|m| m.files).expect("undo the side file with the text edits");
+    undo.run(&mut files::disk::Disk);
+    s.cx.run_until_parked();
+    assert!(!side.exists());
+    s.read(|w| {
+        let file = w.editors.active().unwrap();
+        assert!(file.document().is("file", &target) && file.is_dirty());
+        assert_eq!(file.document().lines[0], "changed");
+    });
+}
+
+fn save_with_grouped_side_file(s: &mut Untitled<'_>) -> PathBuf {
+    let (source, target, side) = (s.dir.join("source.txt"), s.dir.join("saved.txt"), s.dir.join("side.txt"));
+    let (mut saved, action) = file_save_as_with_fix_all(s, &source, &target);
+    action.reply.unwrap().send(Ok(json!({ "actions": [{
+        "title": "Fix", "kind": "source.fixAll", "edit": { "edits": [
+            { "newResource": crate::editor::uri_value("file", &side), "options": { "skipTrashBin": true } },
+            fix_all_insert(&action.args[1], "inserted ")
+        ] }
+    }] }))).unwrap();
+    s.cx.run_until_parked();
+    let create = s.host.try_iter().find_map(|m| m.files).expect("create the empty side file");
+    create.run(&mut Disk);
+    s.cx.run_until_parked();
+    assert_eq!(saved.try_recv().unwrap(), Some(true));
+    assert!(std::fs::read(&side).unwrap().is_empty());
+    side
+}
+
+#[gpui::test]
+fn save_as_grouped_undo_preserves_a_replaced_or_edited_side_file(cx: &mut TestAppContext) {
+    for replaced in [true, false] {
+        let mut s = untitled(&format!("save-as-undo-side-{replaced}"), "{}", cx);
+        let side = save_with_grouped_side_file(&mut s);
+        if replaced { std::fs::rename(&side, s.dir.join("previous.txt")).unwrap(); }
+        std::fs::write(&side, "unrelated bytes").unwrap();
+        s.run("undo", vec![]);
+        let undo = s.host.try_iter().find_map(|m| m.files).expect("the grouped undo reaches the file edit");
+        undo.run(&mut files::disk::Disk);
+        s.cx.run_until_parked();
+        assert_eq!(std::fs::read(&side).unwrap(), b"unrelated bytes");
+        s.read(|w| assert!(w.notifications.model.items.iter().any(|item| item.message.text().contains("side.txt"))));
+    }
+}
+
+/// Like Providers::did_run, route model updates to the workbench before
+/// notifying extensions. Disk alone silently ignores both callbacks.
+struct ReportingDisk<'a, 'cx> {
+    window: &'a mut Untitled<'cx>,
+    events: Vec<(FileOperation, Vec<SourceTarget>)>,
+}
+
+impl FileSystem for ReportingDisk<'_, '_> {
+    fn capabilities(&mut self, scheme: &str) -> Option<u32> { Disk.capabilities(scheme) }
+    fn stat(&mut self, resource: &Resource) -> files::Result<files::Stat> { Disk.stat(resource) }
+    fn read_dir(&mut self, resource: &Resource) -> files::Result<Vec<(String, u32)>> { Disk.read_dir(resource) }
+    fn read_file(&mut self, resource: &Resource, cancelled: &dyn Fn() -> bool) -> files::Result<Vec<u8>> { Disk.read_file(resource, cancelled) }
+    fn write_file(&mut self, resource: &Resource, bytes: &[u8], create: bool, overwrite: bool) -> files::Result<()> { Disk.write_file(resource, bytes, create, overwrite) }
+    fn mkdir(&mut self, resource: &Resource) -> files::Result<()> { Disk.mkdir(resource) }
+    fn delete(&mut self, resource: &Resource, recursive: bool, trash: bool) -> files::Result<()> { Disk.delete(resource, recursive, trash) }
+    fn rename(&mut self, from: &Resource, to: &Resource, overwrite: bool) -> files::Result<()> { Disk.rename(from, to, overwrite) }
+    fn copy(&mut self, from: &Resource, to: &Resource, overwrite: bool) -> files::Result<()> { Disk.copy(from, to, overwrite) }
+}
+
+impl WorkingCopyFiles for ReportingDisk<'_, '_> {
+    fn participate(&mut self, _: FileOperation, _: &[SourceTarget], _: UndoInfo) { panic!("unexpected participant during Undo or Redo") }
+    fn enable_trash(&mut self) -> bool { false }
+    fn empty_file(&mut self, resource: &Resource) -> Vec<u8> { Disk.empty_file(resource) }
+
+    fn did_run(&mut self, operation: FileOperation, files: &[SourceTarget]) {
+        let [file] = files else { panic!("expected one side file") };
+        let path = files::disk::fs_path(&file.target);
+        let mut pair = json!({ "target": crate::editor::uri_value("file", &path) });
+        if operation == FileOperation::Create { pair["bytes"] = json!(std::fs::read(path).unwrap()); }
+        self.window.host_request("workbench", "didRunFileOperation", &[json!(operation as u8), json!([pair])]);
+        self.notify_file_operation(operation, files);
+    }
+
+    fn notify_file_operation(&mut self, operation: FileOperation, files: &[SourceTarget]) {
+        self.events.push((operation, files.to_vec()));
+    }
+}
+
+#[gpui::test]
+fn save_as_grouped_undo_and_redo_preserve_typing_in_a_new_side_model(cx: &mut TestAppContext) {
+    for redo in [false, true] {
+        let mut s = untitled(&format!("save-as-side-model-{redo}"), "{}", cx);
+        let side = save_with_grouped_side_file(&mut s);
+        s.run("undo", vec![]);
+        let mut job = s.host.try_iter().find_map(|m| m.files).expect("pending Undo");
+        let uri = crate::editor::uri_value("file", &side);
+        s.workbench.update(s.cx, |w, cx| w.try_open_document(&uri, &json!({}), &Value::Null, false, cx)).unwrap();
+        if redo {
+            job.run(&mut Disk);
+            s.cx.run_until_parked();
+            assert!(!side.exists());
+            s.run("redo", vec![]);
+            job = s.host.try_iter().find_map(|m| m.files).expect("pending Redo");
+        }
+        s.workbench.update(s.cx, |w, cx| w.update_model("file", &side, "independent typing", false, cx));
+        let mut host = ReportingDisk { window: &mut s, events: Vec::new() };
+        job.run(&mut host);
+        let operation = if redo { FileOperation::Create } else { FileOperation::Delete };
+        assert_eq!(host.events, [(operation, vec![SourceTarget { source: None, target: Resource::from_fs_path(&side) }])]);
+        s.cx.run_until_parked();
+        assert_eq!(side.exists(), redo);
+        s.read(|w| {
+            let file = w.editors.model("file", &side).unwrap();
+            assert!(file.is_dirty());
+            assert_eq!(file.document().lines[0], "independent typing");
+        });
+    }
+}
+
+#[gpui::test]
+fn save_as_checks_all_file_operations_before_starting_a_source_action(cx: &mut TestAppContext) {
+    for protected in ["source", "target", "folder", "alias"] {
+        let mut s = untitled(&format!("save-as-protected-{protected}"), "{}", cx);
+        let (source, target, side) = (s.dir.join("source.txt"), s.dir.join("saved.txt"), s.dir.join("side.txt"));
+        let (mut saved, action) = file_save_as_with_fix_all(&mut s, &source, &target);
+        let alias = s.dir.join("alias.txt");
+        let path = match protected {
+            "source" => &source,
+            "target" => &target,
+            "folder" => &s.dir,
+            _ => {
+                std::fs::hard_link(&target, &alias).unwrap();
+                &alias
+            }
+        };
+        action.reply.unwrap().send(Ok(json!({ "actions": [{
+            "title": "Fix", "kind": "source.fixAll", "edit": { "edits": [
+                { "newResource": crate::editor::uri_value("file", &side) },
+                fix_all_insert(&action.args[1], "unexpected "),
+                { "oldResource": crate::editor::uri_value("file", path) }
+            ] }
+        }] }))).unwrap();
+        s.cx.run_until_parked();
+        assert!(!s.host.try_iter().any(|message| message.files.is_some()));
+        assert_eq!(saved.try_recv().unwrap(), Some(false));
+        assert_eq!(std::fs::read(&target).unwrap(), b"before");
+        assert!(!side.exists());
+        s.read(|w| {
+            let file = w.editors.active().unwrap();
+            assert!(file.document().is("file", &source) && file.is_dirty());
+            assert_eq!(file.document().lines[0], "changed");
+        });
+    }
+}
+
+#[gpui::test]
+fn save_as_rejects_an_unsafe_edit_before_changing_a_side_model_or_file(cx: &mut TestAppContext) {
+    for case in ["overwrite", "overwrite-new", "delete", "userdata", "query", "hardlink"] {
+        let mut s = untitled(&format!("save-as-unsafe-{case}"), "{}", cx);
+        let (source, target) = (s.dir.join("source.txt"), s.dir.join("saved.txt"));
+        let (other, side) = (s.dir.join("other.txt"), s.dir.join("side.txt"));
+        std::fs::write(&other, "other").unwrap();
+        std::fs::write(&side, "keep").unwrap();
+        s.workbench.update_in(s.cx, |w, window, cx| w.open_file(other.clone(), true, window, cx));
+        let (mut saved, action) = file_save_as_with_fix_all(&mut s, &source, &target);
+        let uri = crate::editor::uri_value("file", &side);
+        let alias = s.dir.join("alias.txt");
+        let unsafe_edit = match case {
+            "overwrite" => json!({ "newResource": uri, "options": { "overwrite": true } }),
+            "overwrite-new" => json!({ "newResource": crate::editor::uri_value("file", &alias), "options": { "overwrite": true } }),
+            "delete" => json!({ "oldResource": uri }),
+            "userdata" | "query" => {
+                let mut uri = crate::editor::uri_value(if case == "userdata" { "vscode-userdata" } else { "file" }, &alias);
+                uri["query"] = json!("version=1");
+                json!({ "newResource": uri })
+            }
+            _ => {
+                std::fs::hard_link(&source, &alias).unwrap();
+                fix_all_insert(&crate::editor::uri_value("file", &alias), "unexpected ")
+            }
+        };
+        let mut edits = vec![fix_all_insert(&crate::editor::uri_value("file", &other), "unexpected "), unsafe_edit];
+        if case == "overwrite" || case == "delete" {
+            let occupied = s.dir.join("occupied.txt");
+            std::fs::write(&occupied, "occupied").unwrap();
+            edits.push(json!({ "newResource": crate::editor::uri_value("file", &occupied) }));
+        }
+        action.reply.unwrap().send(Ok(json!({ "actions": [{
+            "title": "Fix", "kind": "source.fixAll", "edit": { "edits": edits }
+        }] }))).unwrap();
+        s.cx.run_until_parked();
+        assert!(!s.host.try_iter().any(|message| message.files.is_some()));
+        assert_eq!(saved.try_recv().unwrap(), Some(false));
+        assert_eq!(std::fs::read(&side).unwrap(), b"keep");
+        assert_eq!(std::fs::read(&source).unwrap(), b"original");
+        assert_eq!(std::fs::read(&target).unwrap(), b"before");
+        s.read(|w| {
+            let other = w.editors.model("file", &other).unwrap();
+            assert!(!other.is_dirty());
+            assert_eq!(other.document().lines[0], "other");
+            assert!(w.editors.model("file", &alias).is_none());
+            assert!(w.notifications.model.items.iter().any(|item| item.message.text().contains("Save As stopped")));
+        });
+    }
+}
+
+#[gpui::test]
+fn save_as_keeps_the_first_create_undo_when_a_competing_link_blocks_the_second(cx: &mut TestAppContext) {
+    let mut s = untitled("save-as-exclusive-create", "{}", cx);
+    let (source, target) = (s.dir.join("source.txt"), s.dir.join("saved.txt"));
+    let (first, second) = (s.dir.join("first.txt"), s.dir.join("second.txt"));
+    let (mut saved, action) = file_save_as_with_fix_all(&mut s, &source, &target);
+    action.reply.unwrap().send(Ok(json!({ "actions": [{
+        "title": "Fix", "kind": "source.fixAll", "edit": { "edits": [
+            { "newResource": crate::editor::uri_value("file", &first),
+              "options": { "skipTrashBin": true, "contents": { "type": "base64", "value": "bmV3" } } },
+            { "newResource": crate::editor::uri_value("file", &second) }
+        ] }
+    }] }))).unwrap();
+    s.cx.run_until_parked();
+    let create = s.host.try_iter().find_map(|m| m.files).expect("first create");
+    create.run(&mut files::disk::Disk);
+    s.cx.run_until_parked();
+    let create = s.host.try_iter().find_map(|m| m.files).expect("second create");
+    std::fs::hard_link(&source, &second).unwrap();
+    create.run(&mut files::disk::Disk);
+    s.cx.run_until_parked();
+    assert_eq!(saved.try_recv().unwrap(), Some(false));
+    assert_eq!(std::fs::read(&first).unwrap(), b"new");
+    assert_eq!(std::fs::read(&second).unwrap(), b"original");
+    assert_eq!(std::fs::read(&target).unwrap(), b"before");
+    s.workbench.update_in(s.cx, |w, window, cx| w.open_file(first.clone(), true, window, cx));
+    s.run("undo", vec![]);
+    let undo = s.host.try_iter().find_map(|m| m.files).expect("the successful create has an inverse");
+    undo.run(&mut files::disk::Disk);
+    s.cx.run_until_parked();
+    assert!(!first.exists());
+    assert_eq!(std::fs::read(&second).unwrap(), b"original");
+}
+
+#[gpui::test]
+fn save_as_rechecks_an_unopened_text_edit_after_a_file_reply(cx: &mut TestAppContext) {
+    for case in ["created", "linked", "opened"] {
+        let mut s = untitled(&format!("save-as-text-after-create-{case}"), "{}", cx);
+        let (source, target) = (s.dir.join("source.txt"), s.dir.join("saved.txt"));
+        let (side, other) = (s.dir.join("side.txt"), s.dir.join("other.txt"));
+        let (mut saved, action) = file_save_as_with_fix_all(&mut s, &source, &target);
+        let path = if case != "created" {
+            std::fs::write(&other, "other").unwrap();
+            &other
+        } else {
+            &side
+        };
+        action.reply.unwrap().send(Ok(json!({ "actions": [{
+            "title": "Fix", "kind": "source.fixAll", "edit": { "edits": [
+                { "newResource": crate::editor::uri_value("file", &side) },
+                fix_all_insert(&crate::editor::uri_value("file", path), "inserted")
+            ] }
+        }] }))).unwrap();
+        s.cx.run_until_parked();
+        let create = s.host.try_iter().find_map(|m| m.files).expect("side file create");
+        if case == "linked" {
+            std::fs::remove_file(&other).unwrap();
+            std::fs::hard_link(&source, &other).unwrap();
+        } else if case == "opened" {
+            s.workbench.update_in(s.cx, |w, window, cx| {
+                w.open_file(other.clone(), true, window, cx);
+                w.update_model("file", &other, "newer", false, cx);
+            });
+        }
+        create.run(&mut files::disk::Disk);
+        s.cx.run_until_parked();
+        assert_eq!(saved.try_recv().unwrap(), Some(case == "created"));
+        assert_eq!(std::fs::read(&source).unwrap(), b"original");
+        assert!(std::fs::read(&side).unwrap().is_empty());
+        s.read(|w| {
+            let model = w.editors.model("file", path);
+            if case == "linked" {
+                assert!(model.is_none());
+            } else {
+                let model = model.unwrap();
+                assert!(model.is_dirty());
+                assert_eq!(model.document().lines[0], if case == "created" { "inserted" } else { "newer" });
+            }
+        });
+    }
+}
+
+#[gpui::test]
+fn save_as_preserves_a_dirty_side_model_opened_while_create_was_queued(cx: &mut TestAppContext) {
+    let mut s = untitled("save-as-open-during-create", "{}", cx);
+    let (source, target, side) = (s.dir.join("source.txt"), s.dir.join("saved.txt"), s.dir.join("side.txt"));
+    let (mut saved, action) = file_save_as_with_fix_all(&mut s, &source, &target);
+    action.reply.unwrap().send(Ok(json!({ "actions": [{
+        "title": "Fix", "kind": "source.fixAll", "edit": { "edits": [
+            { "newResource": crate::editor::uri_value("file", &side) },
+            fix_all_insert(&action.args[1], "unexpected ")
+        ] }
+    }] }))).unwrap();
+    s.cx.run_until_parked();
+    let create = s.host.try_iter().find_map(|m| m.files).expect("side file create");
+    std::fs::write(&side, "original side").unwrap();
+    s.workbench.update_in(s.cx, |w, window, cx| {
+        w.open_file(side.clone(), true, window, cx);
+        w.update_model("file", &side, "independent", false, cx);
+    });
+    std::fs::remove_file(&side).unwrap();
+    create.run(&mut files::disk::Disk);
+    s.cx.run_until_parked();
+    assert_eq!(saved.try_recv().unwrap(), Some(false));
+    assert_eq!(std::fs::read(&target).unwrap(), b"before");
+    s.read(|w| {
+        let side = w.editors.model("file", &side).unwrap();
+        assert!(side.is_dirty());
+        assert_eq!(side.document().lines[0], "independent");
+        assert!(w.editors.model("file", &source).unwrap().is_dirty());
+    });
+}
+
+#[gpui::test]
+fn save_as_rechecks_the_source_after_a_workspace_edit_preview(cx: &mut TestAppContext) {
+    let mut s = untitled("save-as-fix-all-preview", "{}", cx);
+    s.workbench.update(s.cx, |w, _| w.skip_dialogs = false);
+    let (source, target, side) = (s.dir.join("source.txt"), s.dir.join("saved.txt"), s.dir.join("side.txt"));
+    let (mut saved, action) = file_save_as_with_fix_all(&mut s, &source, &target);
+    let mut optional = fix_all_insert(&action.args[1], "optional ");
+    optional["metadata"] = json!({ "label": "Optional", "needsConfirmation": true });
+    action.reply.unwrap().send(Ok(json!({ "actions": [{
+        "title": "Fix", "kind": "source.fixAll", "edit": { "edits": [
+            { "newResource": crate::editor::uri_value("file", &side) }, optional
+        ] }
+    }] }))).unwrap();
+    s.cx.run_until_parked();
+    assert!(saved.try_recv().unwrap().is_none());
+    s.workbench.update_in(s.cx, |w, window, _| {
+        let context = w.key_context(window);
+        assert_eq!(context["refactorPreview.enabled"], json!(true));
+        assert_eq!(context["refactorPreview.hasCheckedChanges"], json!(true));
+    });
+    s.workbench.update(s.cx, |w, cx| w.update_model("file", &source, "later", false, cx));
+    s.run("refactorPreview.apply", vec![]);
+    assert!(!s.host.try_iter().any(|message| message.files.is_some()));
+    assert_eq!(saved.try_recv().unwrap(), Some(false));
+    assert!(!side.exists());
+    assert_eq!(std::fs::read(&target).unwrap(), b"before");
+    s.read(|w| assert_eq!(w.editors.model("file", &source).unwrap().document().lines[0], "later"));
+}
+
+#[gpui::test]
+fn close_save_as_rejects_a_file_operation_before_editing_the_draft(cx: &mut TestAppContext) {
+    let mut s = untitled("close-save-file-operation", r#"{ "window.dialogStyle": "custom" }"#, cx);
+    s.workbench.update(s.cx, |w, _| w.skip_dialogs = false);
+    s.new_untitled_file(None);
+    s.set_value("Untitled-1", "draft");
+    organize_imports_on_save(&mut s);
+    let (target, side) = (s.dir.join("saved.txt"), s.dir.join("side.txt"));
+    close_save_as(&mut s, Some(target.clone()));
+    let action = pending_organize_imports(&s);
+    action.reply.unwrap().send(Ok(json!({ "actions": [{
+        "title": "Order", "kind": "source.organizeImports", "edit": { "edits": [
+            fix_all_insert(&action.args[1], "unexpected "),
+            { "newResource": crate::editor::uri_value("file", &side) }
+        ] }
+    }] }))).unwrap();
+    s.cx.run_until_parked();
+    assert!(!s.host.try_iter().any(|message| message.files.is_some()));
+    assert!(!target.exists() && !side.exists());
+    assert!(s.is_dirty("Untitled-1"));
+    s.read(|w| assert_eq!(w.editors.active().unwrap().document().lines[0], "draft"));
+}
+
+#[gpui::test]
+fn save_as_refuses_a_replaced_destination_or_new_source_alias_after_a_side_file_job(cx: &mut TestAppContext) {
+    for case in ["destination", "source", "other"] {
+        let mut s = untitled(&format!("save-as-disk-race-{case}"), "{}", cx);
+        let (source, target, side) = (s.dir.join("source.txt"), s.dir.join("saved.txt"), s.dir.join("side.txt"));
+        let (mut saved, action) = file_save_as_with_fix_all(&mut s, &source, &target);
+        action.reply.unwrap().send(Ok(json!({ "actions": [{
+            "title": "Fix", "kind": "source.fixAll", "edit": { "edits": [
+                { "newResource": crate::editor::uri_value("file", &side) }
+            ] }
+        }] }))).unwrap();
+        s.cx.run_until_parked();
+        let create = s.host.try_iter().find_map(|m| m.files).expect("save is waiting for the side file");
+        let other = s.dir.join("other.txt");
+        let (replace, link) = match case {
+            "destination" => (&target, &source),
+            "source" => (&source, &target),
+            _ => {
+                std::fs::write(&other, "newest").unwrap();
+                let stamp = std::fs::metadata(&target).unwrap().modified().unwrap();
+                std::fs::File::options().write(true).open(&other).unwrap().set_modified(stamp).unwrap();
+                (&target, &other)
+            }
+        };
+        let original = s.dir.join("original.txt");
+        std::fs::rename(replace, &original).unwrap();
+        std::fs::hard_link(link, replace).unwrap();
+        create.run(&mut files::disk::Disk);
+        s.cx.run_until_parked();
+        assert_eq!(saved.try_recv().unwrap(), Some(false));
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), if case == "source" { "before" } else { "original" });
+        assert_eq!(std::fs::read_to_string(&original).unwrap(), if case == "source" { "original" } else { "before" });
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), match case { "destination" => "original", "source" => "before", _ => "newest" });
+        s.read(|w| {
+            let model = w.editors.model("file", &source).unwrap();
+            assert!(model.is_dirty());
+            assert_eq!(model.document().lines[0], "changed");
+            assert!(!w.save_as_pending("file", &target));
+            assert!(w.editors.model("file", &target).is_none());
+            assert_save_as_error_without_file_actions(w, &target);
+        });
+    }
+}
+
+#[gpui::test]
+fn save_as_unlocks_the_selected_file_and_preserves_a_symlink(cx: &mut TestAppContext) {
+    let s = untitled("save-as-linked-target", "{}", cx);
+    let (source, target) = (s.dir.join("source.txt"), s.dir.join("target.txt"));
+    std::fs::write(&source, "source").unwrap();
+    std::fs::write(&target, "before").unwrap();
+    #[cfg(unix)]
+    let selected = {
+        let link = s.dir.join("link.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        link
+    };
+    #[cfg(windows)]
+    let selected = target.clone();
+    let mut permissions = std::fs::metadata(&target).unwrap().permissions();
+    permissions.set_readonly(true);
+    std::fs::set_permissions(&target, permissions).unwrap();
+    s.workbench.update_in(s.cx, |w, window, cx| {
+        w.open_file(source.clone(), true, window, cx);
+        w.update_model("file", &source, "new", false, cx);
+    });
+    let mut saved = s.workbench.update(s.cx, |w, cx| {
+        w.do_save_as("file", &source, selected.clone(), super::SaveOptions { unlock: true, ..Default::default() }, cx)
+    });
+    s.cx.run_until_parked();
+    assert_eq!(saved.try_recv().unwrap(), Some(true));
+    assert_eq!(std::fs::read(&source).unwrap(), b"source");
+    assert_eq!(std::fs::read(&target).unwrap(), b"new");
+    assert!(!files::disk::write_locked(&std::fs::metadata(&target).unwrap()));
+    #[cfg(unix)]
+    assert!(std::fs::symlink_metadata(selected).unwrap().is_symlink());
+}
+
+#[gpui::test]
+fn save_as_stops_after_a_failed_file_edit_or_a_concurrent_change_to_either_model(cx: &mut TestAppContext) {
+    for case in ["conflict", "cancelled", "source", "target"] {
+        let mut s = untitled(&format!("save-as-fix-all-{case}"), "{}", cx);
+        let (source, target, side) = (s.dir.join("source.txt"), s.dir.join("saved.txt"), s.dir.join("side.txt"));
+        let (mut saved, action) = file_save_as_with_fix_all(&mut s, &source, &target);
+        action.reply.unwrap().send(Ok(json!({ "actions": [{
+            "title": "Fix", "kind": "source.fixAll", "edit": { "edits": [
+                fix_all_insert(&action.args[1], "first "),
+                { "newResource": crate::editor::uri_value("file", &side) },
+                fix_all_insert(&action.args[1], "unexpected ")
+            ] }
+        }] }))).unwrap();
+        s.cx.run_until_parked();
+        let create = s.host.try_iter().find_map(|m| m.files).expect("the file operation is pending");
+        match case {
+            "cancelled" => drop(create),
+            "conflict" => {
+                std::fs::write(&side, "conflict").unwrap();
+                create.run(&mut files::disk::Disk);
+            }
+            _ => {
+                let path = if case == "source" { &source } else { &target };
+                s.workbench.update(s.cx, |w, cx| w.update_model("file", path, "independent", false, cx));
+                create.run(&mut files::disk::Disk);
+            }
+        }
+        s.cx.run_until_parked();
+        assert_eq!(saved.try_recv().unwrap(), Some(false));
+        assert_eq!(std::fs::read(&source).unwrap(), b"original");
+        assert_eq!(std::fs::read(&target).unwrap(), b"before");
+        if case == "conflict" { assert_eq!(std::fs::read(&side).unwrap(), b"conflict"); }
+        assert_eq!(side.exists(), case != "cancelled");
+        s.read(|w| {
+            let file = w.editors.active().unwrap();
+            assert!(file.document().is("file", &source) && file.is_dirty());
+            assert_eq!(file.document().lines[0], if case == "source" { "independent" } else { "changed" });
+            assert!(!w.save_as_pending("file", &target));
+            let staged = w.editors.model("file", &target);
+            if case == "target" {
+                assert!(staged.is_some_and(|file| file.is_dirty() && file.document().lines[0] == "independent"));
+            } else {
+                assert!(staged.is_none());
+            }
+        });
+    }
+}
+
 /// codeAction.ts `applyCodeAction` awaits the resolved command even when it supplies no edit.
 #[gpui::test]
 fn save_as_waits_for_a_resolved_source_command_before_replacing_the_file(cx: &mut TestAppContext) {
@@ -762,6 +1305,39 @@ fn save_as_accepts_a_source_action_editing_the_destination_and_another_file(cx: 
 }
 
 #[gpui::test]
+fn save_as_rejects_an_unversioned_edit_to_another_draft_before_creating_a_file(cx: &mut TestAppContext) {
+    let mut s = untitled("save-as-second-draft", "{}", cx);
+    s.new_untitled_file(None);
+    s.set_value("Untitled-1", "source");
+    s.new_untitled_file(None);
+    s.set_value("Untitled-2", "other");
+    organize_imports_on_save(&mut s);
+    let (target, side) = (s.dir.join("target.txt"), s.dir.join("side.txt"));
+    let mut saved = s.workbench.update(s.cx, |w, cx| w.do_save_as("untitled", Path::new("Untitled-1"), target.clone(), Default::default(), cx));
+    s.cx.run_until_parked();
+    let action = pending_organize_imports(&s);
+    s.set_value("Untitled-2", "later typing");
+    action.reply.unwrap().send(Ok(json!({ "actions": [{
+        "title": "Order", "kind": "source.organizeImports", "edit": { "edits": [
+            fix_all_insert(&action.args[1], "unexpected "),
+            { "newResource": crate::editor::uri_value("file", &side) },
+            { "resource": crate::editor::uri_value("untitled", Path::new("Untitled-2")), "textEdit": { "text": "old" } }
+        ] }
+    }] }))).unwrap();
+    s.cx.run_until_parked();
+    assert!(!s.host.try_iter().any(|message| message.files.is_some()));
+    assert_eq!(saved.try_recv().unwrap(), Some(false));
+    assert!(!target.exists() && !side.exists());
+    s.read(|w| {
+        for (draft, text) in [("Untitled-1", "source"), ("Untitled-2", "later typing")] {
+            let model = w.editors.model("untitled", Path::new(draft)).unwrap();
+            assert!(model.is_dirty());
+            assert_eq!(model.document().lines[0], text);
+        }
+    });
+}
+
+#[gpui::test]
 fn save_as_rejects_an_action_requiring_confirmation_before_applying_any_edits(cx: &mut TestAppContext) {
     let mut s = draft_in_two_diffs("diff-save-action-confirm", cx);
     organize_imports_on_save(&mut s);
@@ -906,6 +1482,62 @@ fn cancelling_save_as_keeps_a_redo_that_predates_staging(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+fn cancelling_save_as_restores_closed_file_history_only_when_the_text_matches(cx: &mut TestAppContext) {
+    let mut s = draft_in_two_diffs("diff-save-rollback-closed", cx);
+    let target = s.dir.join("existing.txt");
+    std::fs::write(&target, "original").unwrap();
+    s.workbench.update_in(s.cx, |w, window, cx| {
+        w.open_file(target.clone(), true, window, cx);
+        w.update_model("file", &target, "saved", false, cx);
+    });
+    s.run("workbench.action.files.save", vec![]);
+    assert_eq!(std::fs::read(&target).unwrap(), b"saved");
+    s.workbench.update(s.cx, |w, cx| w.update_model("file", &target, "prior edit", false, cx));
+    s.run("undo", vec![]);
+    let check = |w: &Workbench, text: &str, dirty: bool| {
+        let file = w.editors.active().unwrap();
+        assert!(file.document().is("file", &target));
+        assert_eq!(file.document().lines[0], text);
+        assert_eq!(file.is_dirty(), dirty);
+        (file.text_model().version_id, file.alternative_version_id())
+    };
+    format_save_all(&mut s);
+    for (draft, changed_on_disk) in [("later", false), ("later again", true)] {
+        let versions = s.read(|w| check(w, "saved", false));
+        assert!(versions.1 > 1, "the saved edit has its own alternative version");
+        s.run("workbench.action.closeActiveEditor", vec![]);
+        assert!(s.read(|w| w.editors.model("file", &target).is_none()));
+        let mut save = s.workbench.update(s.cx, |w, cx| w.do_save_as("untitled", Path::new("Untitled-1"), target.clone(), Default::default(), cx));
+        s.cx.run_until_parked();
+        let formatter = pending_formatter(&s);
+        s.set_value("Untitled-1", draft);
+        formatter.reply.unwrap().send(Ok(json!([]))).unwrap();
+        s.cx.run_until_parked();
+        assert_eq!(save.try_recv().unwrap(), Some(false));
+        assert!(s.read(|w| w.editors.model("file", &target).is_none()));
+        assert_eq!(std::fs::read(&target).unwrap(), b"saved");
+        if changed_on_disk {
+            std::fs::write(&target, "replacement").unwrap();
+        }
+        s.workbench.update_in(s.cx, |w, window, cx| w.open_file(target.clone(), true, window, cx));
+        if changed_on_disk {
+            s.read(|w| {
+                check(w, "replacement", false);
+                let file = w.editors.active().unwrap();
+                let key = file.undo_key();
+                assert!(!file.text_model().undo_redo.borrow().has_elements(&key));
+            });
+        } else {
+            assert_eq!(s.read(|w| check(w, "saved", false)), versions);
+            s.run("redo", vec![]);
+            s.read(|w| check(w, "prior edit", true));
+            s.run("undo", vec![]);
+            s.read(|w| check(w, "saved", false));
+        }
+    }
+}
+
+#[gpui::test]
 fn pending_save_as_excludes_other_saves_of_its_target_and_restores_prior_edits_on_cancel(cx: &mut TestAppContext) {
     let mut s = draft_in_two_diffs("diff-save-all-reserved", cx);
     let target = s.dir.join("existing.txt");
@@ -954,6 +1586,83 @@ fn pending_save_as_excludes_other_saves_of_its_target_and_restores_prior_edits_o
 }
 
 #[gpui::test]
+fn rejected_save_as_keeps_a_restored_dirty_target_in_conflict_until_overwrite_or_revert(cx: &mut TestAppContext) {
+    for (overwrite, edit) in [(false, "none"), (true, "none"), (false, "source"), (false, "target")] {
+        let mut s = draft_in_two_diffs(&format!("diff-save-as-conflict-{overwrite}-{edit}"), cx);
+        let (target, moved) = (s.dir.join("existing.txt"), s.dir.join("moved.txt"));
+        std::fs::write(&target, "old").unwrap();
+        let stamp = std::fs::metadata(&target).unwrap().modified().unwrap();
+        format_save_all(&mut s);
+        delayed_auto_save(&mut s);
+        s.workbench.update_in(s.cx, |w, window, cx| {
+            w.open_file(target.clone(), true, window, cx);
+            w.update_model("file", &target, "prior edits", false, cx);
+            w.auto_save_models_changed(cx);
+        });
+        s.cx.run_until_parked();
+        let mut saved = s.workbench.update(s.cx, |w, cx| {
+            w.do_save_as("untitled", Path::new("Untitled-1"), target.clone(), Default::default(), cx)
+        });
+        s.cx.run_until_parked();
+        let formatter = pending_formatter(&s);
+        std::fs::rename(&target, &moved).unwrap();
+        std::fs::write(&target, "new").unwrap();
+        std::fs::File::options().write(true).open(&target).unwrap().set_modified(stamp).unwrap();
+        // A concurrent edit can cancel before the normal write checks identity.
+        if edit == "source" {
+            s.set_value("Untitled-1", "changed draft");
+        } else if edit == "target" {
+            s.workbench.update(s.cx, |w, cx| w.update_model("file", &target, "independent edit", false, cx));
+        }
+        formatter.reply.unwrap().send(Ok(json!([]))).unwrap();
+        s.cx.run_until_parked();
+        assert_eq!(saved.try_recv().unwrap(), Some(false));
+        assert!(s.is_dirty("Untitled-1"));
+        advance_auto_save(&mut s);
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        s.read(|w| {
+            let file = w.editors.model("file", &target).unwrap();
+            assert_eq!(file.document().lines[0], if edit == "target" { "independent edit" } else { "prior edits" });
+            assert!(file.is_dirty() && !w.editor_is_saving(file) && !w.auto_saved_on_shutdown(file));
+            assert_save_as_error_without_file_actions(w, &target);
+        });
+
+        // The ordinary conflict setting and a new timer cannot clear an identity conflict.
+        let uri = crate::editor::uri_value("file", &target);
+        s.workbench.update(s.cx, |w, cx| {
+            w.update_user_setting("editor.formatOnSave", json!(false));
+            w.update_user_setting("files.saveConflictResolution", json!("overwriteFileOnDisk"));
+            w.update_model("file", &target, "later edits", false, cx);
+            w.auto_save_models_changed(cx);
+        });
+        advance_auto_save(&mut s);
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        let mut explicit = s.workbench.update(s.cx, |w, cx| w.try_save_document(&uri, cx)).unwrap();
+        assert_eq!(explicit.try_recv().unwrap(), Some(false));
+        let mut retry = s.workbench.update(s.cx, |w, cx| {
+            w.do_save_as("untitled", Path::new("Untitled-1"), target.clone(), Default::default(), cx)
+        });
+        assert_eq!(retry.try_recv().unwrap(), Some(false));
+        s.read(|w| assert!(w.notifications.model.items.iter().flat_map(|item| &item.primary)
+            .any(|action| action.id == "workbench.files.action.saveIgnoreModifiedSince")));
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        let resolution = if overwrite { "workbench.files.action.saveIgnoreModifiedSince" } else { "workbench.files.action.revertModel" };
+        s.run(resolution, vec![uri]);
+        let resolved = if overwrite { "later edits" } else { "new" };
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), resolved);
+        s.read(|w| {
+            let file = w.editors.model("file", &target).unwrap();
+            assert!(!file.is_dirty());
+            assert_eq!(file.document().lines[0], resolved);
+        });
+        s.workbench.update(s.cx, |w, cx| w.update_model("file", &target, "fresh edit", false, cx));
+        advance_auto_save(&mut s);
+        assert_eq!(std::fs::read(&target).unwrap(), b"fresh edit");
+        assert_eq!(std::fs::read(&moved).unwrap(), b"old");
+    }
+}
+
+#[gpui::test]
 fn discarding_the_diff_draft_does_not_release_its_staged_target_for_auto_save(cx: &mut TestAppContext) {
     let mut s = draft_in_two_diffs("diff-save-discard-pending", cx);
     format_save_all(&mut s);
@@ -977,7 +1686,12 @@ fn discarding_the_diff_draft_does_not_release_its_staged_target_for_auto_save(cx
 fn save_all_keeps_a_file_that_appears_while_formatting_the_diff_draft(cx: &mut TestAppContext) {
     let mut s = draft_in_two_diffs("diff-save-all-target-appeared", cx);
     format_save_all(&mut s);
-    for (name, held_by_host) in [("appeared.txt", false), ("opened.txt", true)] {
+    for (name, held_by_host) in [("appeared.txt", false), ("opened.txt", true), ("overwrite.txt", false)] {
+        if name == "overwrite.txt" {
+            // Bypass the ordinary mtime check. A missing Save As target still
+            // requires exclusive creation at the actual open.
+            s.workbench.update(s.cx, |w, _| w.update_user_setting("files.saveConflictResolution", json!("overwriteFileOnDisk")));
+        }
         let target = s.dir.join(name);
         let mut saved = save_all_as(&mut s, Some(target.clone()));
         let formatter = pending_formatter(&s);
@@ -1310,6 +2024,29 @@ fn close_save_as_preserves_a_dirty_hard_link_destination(cx: &mut TestAppContext
     close_save_as(&mut s, Some(alias));
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
     assert!(s.is_dirty("Untitled-1"));
+}
+
+#[gpui::test]
+fn close_save_as_refuses_a_replacement_with_the_same_size_and_modification_time(cx: &mut TestAppContext) {
+    let mut s = untitled("close-save-replacement", r#"{ "window.dialogStyle": "custom" }"#, cx);
+    s.workbench.update(s.cx, |w, _| w.skip_dialogs = false);
+    s.new_untitled_file(None);
+    s.set_value("Untitled-1", "draft");
+    organize_imports_on_save(&mut s);
+    let (target, replacement) = (s.dir.join("saved.txt"), s.dir.join("other.txt"));
+    std::fs::write(&target, "old").unwrap();
+    std::fs::write(&replacement, "new").unwrap();
+    let stamp = std::fs::metadata(&target).unwrap().modified().unwrap();
+    std::fs::File::options().write(true).open(&replacement).unwrap().set_modified(stamp).unwrap();
+    close_save_as(&mut s, Some(target.clone()));
+    let action = pending_organize_imports(&s);
+    std::fs::rename(&target, s.dir.join("moved.txt")).unwrap();
+    std::fs::rename(&replacement, &target).unwrap();
+    action.reply.unwrap().send(Ok(json!({ "actions": [] }))).unwrap();
+    s.cx.run_until_parked();
+    assert_eq!(std::fs::read(&target).unwrap(), b"new");
+    assert!(s.is_dirty("Untitled-1"));
+    s.read(|w| assert_eq!(w.editors.active().unwrap().document().lines[0], "draft"));
 }
 
 #[gpui::test]

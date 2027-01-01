@@ -35,6 +35,9 @@ pub trait WorkingCopyFiles: FileSystem {
     fn participate(&mut self, operation: FileOperation, files: &[SourceTarget], undo: UndoInfo);
     /// `onDidRunWorkingCopyFileOperation`.
     fn did_run(&mut self, operation: FileOperation, files: &[SourceTarget]);
+    /// Only the extension event. A guarded side file can acquire a dirty
+    /// working copy while its Undo or Redo is waiting on the file worker.
+    fn notify_file_operation(&mut self, _operation: FileOperation, _files: &[SourceTarget]) {}
     /// `files.enableTrash`.
     fn enable_trash(&mut self) -> bool;
     /// `ITextFileService.getEncodedReadable(resource)`: the bytes of a new empty file in its `files.encoding`.
@@ -176,12 +179,140 @@ impl FileEdit {
     }
 }
 
+/// One local CreateOperation for a guarded save. Never run other participants or
+/// reload a model that may have opened since the workbench checked this path.
+pub struct ExclusiveCreate {
+    resource: Resource,
+    options: FileEditOptions,
+    contents: Option<Vec<u8>>,
+}
+
+/// Opening the new file is already a change. Even a failed write needs its Undo.
+pub struct CreatedFile {
+    pub undo: FileUndo,
+    pub written: Result<()>,
+}
+
+impl ExclusiveCreate {
+    pub fn from_edit(edit: FileEdit) -> Option<Self> {
+        let FileEdit::Create { new, options, contents } = edit else { return None };
+        if new.scheme != "file" || !new.authority.is_empty() || !new.query.is_empty()
+            || options.overwrite == Some(true) || options.ignore_if_exists == Some(true) || options.folder == Some(true)
+            || options.copy == Some(true) || options.recursive == Some(true) || options.max_size.is_some()
+        {
+            return None;
+        }
+        let path = crate::disk::fs_path(&new);
+        if !path.is_absolute() || path.file_name().is_none() { return None }
+        Some(Self { resource: new, options, contents })
+    }
+
+    pub fn path(&self) -> std::path::PathBuf {
+        crate::disk::fs_path(&self.resource)
+    }
+
+    /// bulkFileEdits.ts CreateOperation's encoding and inverse, with exclusive
+    /// creation at the actual open, even if a link appeared after preflight.
+    pub fn run(self, fs: &mut impl WorkingCopyFiles, group: u64) -> Result<CreatedFile> {
+        let Self { resource, options, contents } = self;
+        let bytes = contents.unwrap_or_else(|| fs.empty_file(&resource));
+        let (exclusive, written) = ExclusiveUndo::create(&resource, &bytes)?;
+        let inverse = FileEdit::Delete { old: resource, options, undoes_create: false };
+        Ok(CreatedFile { undo: FileUndo { operations: vec![vec![inverse]], group, exclusive: Some(Box::new(exclusive)) }, written })
+    }
+}
+
+/// Only the inverse of an ExclusiveCreate carries this state. Keep a revision
+/// and a content fingerprint until Undo, then the actual bytes needed by Redo.
+#[derive(Debug, PartialEq)]
+enum ExclusiveUndo {
+    Delete { revision: crate::disk::FileRevision, fingerprint: u64 },
+    Create,
+    Unverified,
+}
+
+impl ExclusiveUndo {
+    fn fingerprint(bytes: &[u8]) -> u64 {
+        use std::hash::{DefaultHasher, Hasher};
+        let mut hash = DefaultHasher::new();
+        hash.write(bytes);
+        hash.finish()
+    }
+
+    fn create(resource: &Resource, bytes: &[u8]) -> Result<(Self, Result<()>)> {
+        use std::io::{Seek, Write};
+        let path = crate::disk::path(resource)?;
+        let mut file = std::fs::File::create_new(&path).map_err(|error| crate::disk::io_error(error, "open", &path))?;
+        let written = file.write_all(bytes).map_err(|error| crate::disk::io_error(error, "write", &path));
+        // Even a partial write created a file. Its offset, not the current
+        // length of the file, identifies the prefix that this operation wrote.
+        let bytes = if written.is_ok() {
+            bytes
+        } else {
+            let Some(prefix) = file.stream_position().ok().and_then(|offset| bytes.get(..usize::try_from(offset).ok()?)) else {
+                return Ok((Self::Unverified, written));
+            };
+            prefix
+        };
+        let revision = match crate::disk::FileRevision::from_file(&file) {
+            Ok(revision) => revision,
+            Err(error) => {
+                let error = crate::disk::io_error(error, "fstat", &path);
+                return Ok((Self::Unverified, written.and(Err(error))));
+            }
+        };
+        if revision.size != bytes.len() as u64 {
+            let error = crate::plain_error(format!("{} has changed in the meantime", resource.for_error()));
+            return Ok((Self::Unverified, written.and(Err(error))));
+        }
+        Ok((Self::Delete { revision, fingerprint: Self::fingerprint(bytes) }, written))
+    }
+
+    fn reverse(&mut self, edit: &mut FileEdit, fs: &mut impl WorkingCopyFiles) -> Result<()> {
+        use std::io::Read;
+        match (&*self, &*edit) {
+            (Self::Delete { revision, fingerprint }, FileEdit::Delete { old, options, .. }) => {
+                let path = crate::disk::path(old)?;
+                let changed = || crate::plain_error(format!("{} has changed in the meantime", old.for_error()));
+                let file = crate::disk::open_regular(&path, false).map_err(|error| crate::disk::io_error(error, "open", &path))?;
+                let unchanged = || crate::disk::FileRevision::from_file(&file).is_ok_and(|now| &now == revision)
+                    && std::fs::symlink_metadata(&path).is_ok_and(|entry| entry.is_file()) && revision.same_file(&path).unwrap_or(false);
+                if !unchanged() { return Err(changed()) }
+                let trash = options.skip_trash_bin != Some(true) && fs.capabilities(&old.scheme).is_some_and(|caps| caps & TRASH != 0) && fs.enable_trash();
+                crate::validate_delete(fs, old, false, trash)?;
+                let mut bytes = Vec::new();
+                (&file).take(revision.size.saturating_add(1)).read_to_end(&mut bytes).map_err(|error| crate::disk::io_error(error, "read", &path))?;
+                if bytes.len() as u64 != revision.size || Self::fingerprint(&bytes) != *fingerprint || !unchanged() { return Err(changed()) }
+                fs.delete(old, false, trash)?;
+                drop(file);
+                *self = Self::Create;
+                fs.notify_file_operation(FileOperation::Delete, &[SourceTarget { source: None, target: old.clone() }]);
+                *edit = FileEdit::Create { new: old.clone(), options: options.clone(), contents: Some(bytes) };
+                Ok(())
+            }
+            (Self::Create, FileEdit::Create { new, options, contents: Some(bytes) }) => {
+                let (next, written) = Self::create(new, bytes)?;
+                if written.is_ok() {
+                    fs.notify_file_operation(FileOperation::Create, &[SourceTarget { source: None, target: new.clone() }]);
+                }
+                *edit = FileEdit::Delete { old: new.clone(), options: options.clone(), undoes_create: false };
+                *self = next;
+                written
+            }
+            _ => Err(crate::plain_error("Could not verify the created file.")),
+        }
+    }
+}
+
 /// `FileUndoRedoElement`: the edits that reverse each group of the applied edit, in order, and the edit's
 /// `UndoRedoGroup` id. It crosses from the extension host thread to the workbench as JSON.
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct FileUndo {
     pub operations: Vec<Vec<FileEdit>>,
     pub group: u64,
+    // Guarded creates travel on the local FileJob channel, never as a host DTO.
+    #[serde(skip)]
+    exclusive: Option<Box<ExclusiveUndo>>,
 }
 
 /// `new UndoRedoGroup()`: a group id no other edit has (`UndoRedoGroup._ID`).
@@ -193,6 +324,12 @@ pub fn new_undo_group() -> u64 {
 impl FileUndo {
     /// `undo` and `redo` (`_reverse`): performs each group and keeps what reverses it again.
     pub fn reverse(&mut self, fs: &mut impl WorkingCopyFiles) -> Result<()> {
+        if let Some(exclusive) = &mut self.exclusive {
+            let Some(edit) = self.operations.first_mut().and_then(|group| group.first_mut()) else {
+                return Err(crate::plain_error("Could not verify the created file."));
+            };
+            return exclusive.reverse(edit, fs);
+        }
         for operation in &mut self.operations {
             *operation = perform(fs, operation, UndoInfo { undo_redo_group_id: None, is_undoing: true })?;
         }
@@ -224,7 +361,7 @@ pub fn apply(fs: &mut impl WorkingCopyFiles, edits: Vec<FileEdit>, undo_redo_gro
     }
     // bulkEditService.ts: an edit without a running group's id starts a group of its own.
     let undo_group = undo_redo_group_id.unwrap_or_else(new_undo_group);
-    let mut undo = FileUndo { operations: Vec::new(), group: undo_group };
+    let mut undo = FileUndo { group: undo_group, ..FileUndo::default() };
     for group in groups {
         undo.operations.push(perform(fs, &group, UndoInfo { undo_redo_group_id: Some(undo_group), is_undoing: false })?);
     }

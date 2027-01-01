@@ -45,6 +45,12 @@ impl DisposedModels {
     /// them (`_schemaShouldMaintainUndoRedoElements`), they fit in the cache and the text is small enough to hash;
     /// otherwise its stack goes back to before its first edit.
     pub fn insert(&mut self, model: OpenEditor) {
+        self.insert_snapshot(model, None);
+    }
+
+    /// A cancelled Save As already has the text, version and alternative version
+    /// matching the restored stack. Discard its temporary model without another edit.
+    pub(crate) fn insert_snapshot(&mut self, model: OpenEditor, snapshot: Option<(&str, u32, u32)>) {
         let key = model.document().uri_string();
         let model = model.text_model();
         let mut heap_size = None;
@@ -55,7 +61,14 @@ impl DisposedModels {
                 *heap_size.get_or_insert(0) += size;
             }
         }
-        let text = model.document.lines.join(model.document.eol);
+        let joined;
+        let (text, version_id, alternative_version_id) = match snapshot {
+            Some(snapshot) => snapshot,
+            None => {
+                joined = model.document.lines.join(model.document.eol);
+                (joined.as_str(), model.version_id, model.history.alternative_version_id)
+            }
+        };
         let Some(heap_size) = heap_size.filter(|&size| size <= MAX_MEMORY_FOR_CLOSED_FILES_UNDO_STACK && text.len() <= MAX_MODEL_SIZE) else {
             if let Some(snapshot) = &model.initial_undo_redo_snapshot {
                 model.undo_redo.borrow_mut().restore_snapshot(snapshot);
@@ -67,9 +80,9 @@ impl DisposedModels {
         let disposed = DisposedModel {
             undo_redo: model.undo_redo.clone(),
             initial_undo_redo_snapshot: model.initial_undo_redo_snapshot.clone(),
-            version_id: model.version_id,
-            alternative_version_id: model.history.alternative_version_id,
-            digest: digest(&text),
+            version_id,
+            alternative_version_id,
+            digest: digest(text),
             time: Instant::now(),
             heap_size,
         };

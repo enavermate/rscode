@@ -167,7 +167,7 @@ impl Workbench {
 
     /// fileEditorInput.ts `isSaving`: a dirty file with a short auto save delay shows as clean, the save is due.
     pub(super) fn editor_is_saving(&self, model: &OpenEditor) -> bool {
-        !self.untitled_working_copy(model) && model.is_dirty() && self.auto_save_configuration(Some(model)).short_delay
+        !self.untitled_working_copy(model) && model.is_dirty() && !self.text_files.has_save_as_conflict(model) && self.auto_save_configuration(Some(model)).short_delay
     }
 
     /// `WorkingCopyCapabilities.Untitled`: never auto saved. A search editor is untitled until it has a file.
@@ -180,10 +180,11 @@ impl Workbench {
     }
 
     /// editorAutoSave.ts: remove suspended copies from the timers and marker retries. A new
-    /// independent edit can schedule again once Save As has finished or cancelled.
+    /// independent edit can schedule after ordinary cancellation. A replaced
+    /// destination stays suspended until its save conflict has been resolved.
     fn can_auto_save(&self, model: &OpenEditor) -> bool {
         let document = model.document();
-        !self.untitled_working_copy(model) && !self.save_as_pending(&document.scheme, &document.path)
+        !self.untitled_working_copy(model) && !self.save_as_pending(&document.scheme, &document.path) && !self.text_files.has_save_as_conflict(model)
     }
 
     /// Runs from every frame, as every model change and editor switch renders: content changes of dirty models

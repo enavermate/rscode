@@ -570,6 +570,41 @@ fn reopen_closed_editor_brings_back_the_last_closed_file(cx: &mut TestAppContext
     assert_eq!(groups(&workbench, cx).0, vec![vec!["a.txt".to_string(), "b.txt".to_string()]]);
 }
 
+/// historyService.ts `doReopenLastClosedEditor` checks the active group, even
+/// when the closed input came from another group that still exists.
+#[gpui::test]
+fn reopen_closed_editor_skips_a_file_or_pair_already_in_the_active_group(cx: &mut TestAppContext) {
+    for (name, paired) in [("reopen-open-file", false), ("reopen-open-pair", true)] {
+        let (_dir, workbench, cx) = workbench_with(name, &["keep.txt", "shared.txt"], cx);
+        if paired {
+            workbench.update(cx, |w, cx| {
+                let tab = w.editors.active_tab().unwrap();
+                let (entry, model) = (tab.model_id, tab.model.clone());
+                w.editors.attach_secondary_editor(entry, model, &json!(null), true);
+                w.editors_changed(cx);
+            });
+        }
+        run(&workbench, "workbench.action.splitEditorRight", cx);
+        run(&workbench, "workbench.action.focusFirstEditorGroup", cx);
+        run(&workbench, "workbench.action.closeActiveEditor", cx);
+        run(&workbench, "workbench.action.focusSecondEditorGroup", cx);
+        let before = groups(&workbench, cx);
+        assert_eq!(before, (vec![vec!["keep.txt".to_owned()], vec!["shared.txt".to_owned()]], 1));
+        let current = workbench.update_in(cx, |w, window, _| {
+            assert_eq!(w.key_context(window)["canReopenClosedEditor"], json!(true));
+            let tab = w.editors.active_tab().unwrap();
+            assert_eq!(w.editors.identical_secondary(tab).is_some(), paired);
+            tab.model_id
+        });
+        run(&workbench, "workbench.action.reopenClosedEditor", cx);
+        assert_eq!(groups(&workbench, cx), before);
+        workbench.update_in(cx, |w, window, _| {
+            assert_eq!(w.editors.active_tab().unwrap().model_id, current);
+            assert_eq!(w.key_context(window)["canReopenClosedEditor"], json!(false));
+        });
+    }
+}
+
 /// editorActions.ts `ClearEditorHistoryAction` confirms through `dialogService.confirm`, which
 /// `window.dialogStyle: custom` shows as the workbench's custom dialog with the warning codicon.
 #[gpui::test]

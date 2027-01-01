@@ -636,6 +636,10 @@ impl WorkingCopyFiles for Providers<'_> {
             }
         }
         _ = self.session.ask_workbench("workbench", "didRunFileOperation", vec![json!(operation as u8), pairs]);
+        self.notify_file_operation(operation, files);
+    }
+
+    fn notify_file_operation(&mut self, operation: FileOperation, files: &[SourceTarget]) {
         self.session.notify("ExtHostFileSystemEventService", "$onDidRunFileOperation", vec![json!(operation as u8), source_targets(files)]);
     }
 
