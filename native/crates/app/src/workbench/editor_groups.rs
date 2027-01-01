@@ -744,9 +744,13 @@ impl Workbench {
 
     /// Makes `group` the active one: its code editor state comes back from `views`, the leaving one goes there.
     pub(super) fn activate_group(&mut self, group: u32) {
+        self.swap_group(group, 0);
+    }
+
+    fn swap_group(&mut self, group: u32, previous_rank: usize) -> usize {
         let previous = self.editors.id;
         if group == previous {
-            return;
+            return 0;
         }
         let view = self.editor_groups.views.remove(&group).unwrap_or_default();
         let leaving = GroupView {
@@ -755,19 +759,21 @@ impl Workbench {
             minimap_info: std::mem::replace(&mut self.minimap.info, view.minimap_info),
         };
         self.editor_groups.views.insert(previous, leaving);
-        self.editors.activate_group(group);
+        let rank = self.editors.swap_group(group, previous_rank);
         if let Some(part) = self.part_of_group(group) {
             self.editor_groups.switch_part(part);
         }
         self.find_editor_changed();
+        rank
     }
 
-    /// Runs `run` with `group` as the active group, then brings the active group and part back.
+    /// Run with `group` active, then restore the active group and part. Drawing or laying out an inactive
+    /// group must leave it in its original position in the order used by `remove_group`.
     pub(super) fn with_group<R>(&mut self, group: u32, run: impl FnOnce(&mut Self) -> R) -> R {
         let (active, part) = (self.editors.id, self.editor_groups.part);
-        self.activate_group(group);
+        let rank = self.swap_group(group, 0);
         let result = run(self);
-        self.activate_group(active);
+        self.swap_group(active, if self.editors.id == group { rank } else { 0 });
         self.editor_groups.switch_part(part);
         result
     }

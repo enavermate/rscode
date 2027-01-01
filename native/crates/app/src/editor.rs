@@ -1718,8 +1718,14 @@ impl EditorGroup {
 
     /// Makes group `id` the active one (`activateGroup`); its editor follows what other groups did to its model.
     pub fn activate_group(&mut self, id: u32) {
+        self.swap_group(id, 0);
+    }
+
+    /// Put the leaving group at `previous_rank` in the inactive groups' MRU and return the incoming group's
+    /// old rank. A temporary swap can then put it back without copying the MRU on each frame.
+    pub(crate) fn swap_group(&mut self, id: u32, previous_rank: usize) -> usize {
         if id == self.id {
-            return;
+            return 0;
         }
         let index = self.other_groups.iter().position(|group| group.id == id).expect("activating an open group");
         let mut group = self.other_groups.remove(index);
@@ -1732,11 +1738,15 @@ impl EditorGroup {
         std::mem::swap(&mut self.diff_part_width, &mut group.diff_part_width);
         std::mem::swap(&mut self.diff_split_ratio, &mut group.diff_split_ratio);
         self.other_groups.push(group);
-        self.group_mru.retain(|group| *group != id);
-        self.group_mru.insert(0, previous);
+        let rank = self.group_mru.iter().position(|group| *group == id).unwrap_or(self.group_mru.len());
+        if rank < self.group_mru.len() {
+            self.group_mru.remove(rank);
+        }
+        self.group_mru.insert(previous_rank.min(self.group_mru.len()), previous);
         if let Some(editor) = self.active_mut() {
             editor.sync_with_model();
         }
+        rank
     }
 
     /// Whether the part has more than one editor group.

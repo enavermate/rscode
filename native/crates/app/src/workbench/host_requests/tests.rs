@@ -179,6 +179,9 @@ fn a_background_show_preserves_group_recency_on_success_and_failure(cx: &mut Tes
     let groups = workbench.read_with(cx, |workbench, _| workbench.groups_in_grid_order());
     assert_eq!(groups.len(), 3);
     let order = |cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.editors.group_ids_mru());
+    // A frame draws the third group last. Its temporary activation must not make it second in the MRU.
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
     assert_eq!(order(cx), groups);
     let options = json!({ "position": 2, "preserveFocus": true });
     show_from_host(&workbench, &file, options.clone(), cx).unwrap();
@@ -195,6 +198,7 @@ fn a_background_show_preserves_group_recency_on_success_and_failure(cx: &mut Tes
 
     // Two new groups go after the previously active ones, in creation order.
     show_from_host(&workbench, &file, json!({ "position": 3, "preserveFocus": true }), cx).unwrap();
+    cx.run_until_parked();
     let expanded = workbench.read_with(cx, |workbench, _| workbench.groups_in_grid_order());
     assert_eq!(expanded.len(), 4);
     assert_eq!(&expanded[..2], &groups[1..]);
