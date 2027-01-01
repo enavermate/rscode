@@ -70,6 +70,34 @@ fn the_host_moves_and_closes_a_diff_tab_by_its_id(cx: &mut TestAppContext) {
     assert!(workbench.read_with(cx, |workbench, _| workbench.editors.editors.is_empty()), "the diff tab closes");
 }
 
+#[gpui::test]
+fn moving_a_preview_diff_into_an_empty_group_pins_it(cx: &mut TestAppContext) {
+    let (dir, workbench, receiver, cx) = workbench_in("diff-tab-pin", cx);
+    let (a, b) = (file_uri(&dir.join("a.txt")), file_uri(&dir.join("b.txt")));
+    workbench.update_in(cx, |workbench, window, cx| {
+        drop(workbench.execute_command("_workbench.diff", vec![a, b, json!("DIFF"), json!([null, { "preview": true }])], window, cx));
+    });
+    cx.run_until_parked();
+    let opened = tab_operations(&receiver).into_iter().rfind(|operation| operation["kind"] == 0).unwrap();
+    let (group, model) = workbench.read_with(cx, |workbench, _| {
+        let tab = workbench.editors.active_tab().unwrap();
+        assert!(tab.preview);
+        (workbench.editors.id, tab.model_id)
+    });
+    let args = vec![opened["tabDto"]["id"].clone(), json!(0), json!(1)];
+    let request = exthost::session::ForwardedRequest { req: 1, proxy: "MainThreadEditorTabs", method: "$moveTab".into(), args };
+    let outcome = workbench.update_in(cx, |workbench, window, cx| workbench.handle_host_request(request, window, cx));
+    assert!(matches!(outcome, Outcome::Ready(Ok(_))));
+    cx.run_until_parked();
+    workbench.read_with(cx, |workbench, _| {
+        let dest = workbench.groups_in_grid_order().into_iter().find(|id| *id != group).unwrap();
+        let tabs = workbench.editors.group_tabs(dest).0;
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].model_id, model);
+        assert!(!tabs[0].preview);
+    });
+}
+
 fn dirty_diff<'a>(name: &str, cx: &'a mut TestAppContext) -> (PathBuf, gpui::Entity<Workbench>, Value, &'a mut VisualTestContext) {
     let (dir, workbench, receiver, cx) = workbench_in(name, cx);
     let (a, b) = (file_uri(&dir.join("a.txt")), file_uri(&dir.join("b.txt")));
