@@ -1186,16 +1186,22 @@ impl Workbench {
         if source.document().open_error.is_some() || self.readonly("file", &target).is_some() {
             return saved_already(false);
         }
+        let existing = self.editors.model("file", &target);
+        if let Some(model) = existing && self.text_files.has_save_as_conflict(model) {
+            // Overwrite writes the destination model. It can hold an earlier
+            // revision, or be empty, when the draft is a different working copy.
+            if Rc::ptr_eq(&source.model, &model.model) {
+                self.show_save_error("file", &target, SaveError::ModifiedSince);
+            } else {
+                self.show_save_as_error(&target, SaveError::ModifiedSince);
+            }
+            cx.notify();
+            return saved_already(false);
+        }
         let text = source.document().lines.join(source.document().eol);
         let (encoding, language, indentation, eol) = (source.document().encoding.clone(), source.document().language_id.clone(), source.document().indentation, source.document().eol);
         let (source, version) = (Rc::downgrade(&source.model), source.text_model().version_id);
         let draft = self.draft(scheme, path);
-        let existing = self.editors.model("file", &target);
-        if existing.is_some_and(|model| self.text_files.has_save_as_conflict(model)) {
-            self.show_save_error("file", &target, SaveError::ModifiedSince);
-            cx.notify();
-            return saved_already(false);
-        }
         let staged = existing.is_none();
         let destination = match SaveDestination::capture(&target, staged) {
             Ok(file) => file,

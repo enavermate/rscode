@@ -1639,12 +1639,13 @@ fn rejected_save_as_keeps_a_restored_dirty_target_in_conflict_until_overwrite_or
         assert_eq!(std::fs::read(&target).unwrap(), b"new");
         let mut explicit = s.workbench.update(s.cx, |w, cx| w.try_save_document(&uri, cx)).unwrap();
         assert_eq!(explicit.try_recv().unwrap(), Some(false));
+        s.read(|w| assert!(w.notifications.model.items.iter().flat_map(|item| &item.primary)
+            .any(|action| action.id == "workbench.files.action.saveIgnoreModifiedSince")));
         let mut retry = s.workbench.update(s.cx, |w, cx| {
             w.do_save_as("untitled", Path::new("Untitled-1"), target.clone(), Default::default(), cx)
         });
         assert_eq!(retry.try_recv().unwrap(), Some(false));
-        s.read(|w| assert!(w.notifications.model.items.iter().flat_map(|item| &item.primary)
-            .any(|action| action.id == "workbench.files.action.saveIgnoreModifiedSince")));
+        s.read(|w| assert_save_as_error_without_file_actions(w, &target));
         assert_eq!(std::fs::read(&target).unwrap(), b"new");
         let resolution = if overwrite { "workbench.files.action.saveIgnoreModifiedSince" } else { "workbench.files.action.revertModel" };
         s.run(resolution, vec![uri]);
@@ -1717,6 +1718,13 @@ fn save_all_keeps_a_file_that_appears_while_formatting_the_diff_draft(cx: &mut T
             }
             assert_save_as_error_without_file_actions(w, &target);
         });
+        if held_by_host {
+            let mut retry = save_all_as(&mut s, Some(target.clone()));
+            assert_eq!(retry.try_recv().unwrap(), Some(Ok(json!(false))));
+            s.read(|w| assert_save_as_error_without_file_actions(w, &target));
+            assert_eq!(std::fs::read(&target).unwrap(), b"another writer");
+            assert!(s.is_dirty("Untitled-1"));
+        }
     }
     let retry = s.dir.join("retry.txt");
     let mut saved = save_all_as(&mut s, Some(retry.clone()));
