@@ -433,7 +433,7 @@ impl Workbench {
             let tab = &self.editors.editors[index];
             let editor = self.tab_working_copy(tab);
             let model = editor.text_model();
-            let origin = Rc::new(CloseOrigin { group, tab: tab.model_id, revision: Cell::new(model.version_id), path: model.document.path.clone(), rejected: Cell::new(false) });
+            let origin = Rc::new(CloseOrigin { group, tab: tab.model_id, revision: Cell::new(model.version_id), scheme: model.document.scheme.clone(), path: model.document.path.clone(), rejected: Cell::new(false) });
             (self.editor_name(editor), origin)
         }).unzip();
         let answer = self.show_save_confirm(&names, window, cx);
@@ -445,7 +445,9 @@ impl Workbench {
                 for origin in &prompted {
                     let save = workbench.update(cx, |w, cx| {
                         let Some(index) = w.close_tab_index(group, origin.tab) else { return Ok(None) };
-                        let untitled = w.group_working_copy(group, index).document().scheme == "untitled";
+                        // Swapping the sides of a diff keeps its tab but changes the working copy.
+                        if origin.revision_in(w).is_none() { return Err(()) }
+                        let untitled = origin.scheme == "untitled";
                         if untitled && (!origin.is_current(w) || !w.reserve_draft_close(origin)) {
                             return Err(());
                         }
@@ -467,8 +469,10 @@ impl Workbench {
                         let (mut close, mut discard, mut drafts) = (Vec::new(), Vec::new(), Vec::new());
                         for (index, editor) in w.editors.editors.iter().enumerate() {
                             if !targets.contains(&editor.model_id) { continue }
+                            let origin = prompted.iter().find(|o| o.tab == editor.model_id);
+                            if origin.is_some_and(|origin| origin.revision_in(w).is_none()) { return None }
                             if w.should_confirm_close(index) {
-                                let Some(origin) = prompted.iter().find(|o| o.tab == editor.model_id) else { return None };
+                                let origin = origin?;
                                 let document = w.tab_working_copy(editor).document();
                                 if (answer == ConfirmResult::Save && document.scheme != "untitled") || !origin.is_current(w) {
                                     return None;
@@ -620,6 +624,7 @@ pub(super) struct CloseOrigin {
     group: u32,
     tab: u32,
     revision: Cell<u32>,
+    scheme: String,
     pub(super) path: PathBuf,
     pub(super) rejected: Cell<bool>,
 }
@@ -628,7 +633,7 @@ impl CloseOrigin {
     fn revision_in(&self, w: &Workbench) -> Option<u32> {
         let index = w.close_tab_index(self.group, self.tab)?;
         let model = w.group_working_copy(self.group, index).text_model();
-        (model.document.path == self.path).then_some(model.version_id)
+        model.document.is(&self.scheme, &self.path).then_some(model.version_id)
     }
 
     pub(super) fn is_current(&self, w: &Workbench) -> bool {

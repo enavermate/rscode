@@ -129,6 +129,29 @@ fn closing_the_only_diff_tab_can_cancel_then_discard_the_modified_side(cx: &mut 
 }
 
 #[gpui::test]
+fn swapping_a_diff_during_close_never_saves_or_closes_the_replacement(cx: &mut TestAppContext) {
+    for (name, button) in [("diff-swap-save", 0), ("diff-swap-discard", 1)] {
+        let (dir, workbench, id, cx) = dirty_diff(name, cx);
+        let closing = host_close(&workbench, &id, cx);
+        workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("workbench.action.compareEditor.swapSides", Vec::new(), window, cx)));
+        cx.run_until_parked();
+        if button == 0 {
+            type_at(&workbench, 1, "other ", cx);
+        }
+        answer_close(&workbench, closing, button, false, cx);
+        workbench.read_with(cx, |workbench, _| {
+            assert_eq!(workbench.editors.tab_model(0).document().name(), "a.txt");
+            let previous = workbench.editors.model("file", &dir.join("b.txt")).unwrap();
+            assert!(previous.is_dirty());
+            assert_eq!(previous.document().lines[1], "xTWO");
+        });
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "one\ntwo\nthree\nfour");
+        assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "one\nTWO\nthree\ninserted\nfour");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[gpui::test]
 fn a_diff_close_keeps_edits_made_during_the_prompt_and_can_save_them(cx: &mut TestAppContext) {
     let (dir, workbench, id, cx) = dirty_diff("diff-tab-save", cx);
     let closing = host_close(&workbench, &id, cx);
