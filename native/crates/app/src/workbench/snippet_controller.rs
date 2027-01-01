@@ -146,7 +146,8 @@ impl Workbench {
     /// `_updateState`, after every cursor change: undoing the insert, reaching the last placeholder or leaving the
     /// placeholders ends the session; an active choice shows its options.
     pub(super) fn snippet_state_changed(&mut self, cx: &mut Context<Self>) {
-        let Some(choice) = self.end_finished_snippet_session() else { return };
+        let Some(session) = self.update_snippet_session() else { return };
+        let choice = session.active_choice().map(|(_, start, end)| (start, end));
         if choice.is_some() && choice != self.snippet_choice_shown {
             self.snippet_choice_shown = choice;
             // `queueMicrotask(showSimpleSuggestions)`: after the cursor events of this change, a manual trigger of the
@@ -162,10 +163,9 @@ impl Workbench {
         }
     }
 
-    /// The part of `_updateState` that ends the active editor's session. `None` without a session or once it ended,
-    /// else the range of its active choice. The options of a choice are the active editor's suggest widget, so an
-    /// editor of a group that is not active is checked with this alone.
-    pub(super) fn end_finished_snippet_session(&mut self) -> Option<Option<(crate::editor::Position, crate::editor::Position)>> {
+    /// The editor's own part of `_updateState`. A background selection can end its session without showing
+    /// choices in the active editor's suggest widget.
+    pub(super) fn update_snippet_session(&mut self) -> Option<&SnippetSession> {
         let editor = self.editors.active_mut()?;
         let session = editor.snippet_session.as_ref()?;
         if editor.alternative_version_id() == session.version || !session.has_placeholder() {
@@ -177,7 +177,7 @@ impl Workbench {
             editor.snippet_session = None;
             return None;
         }
-        Some(session.active_choice().map(|(_, start, end)| (start, end)))
+        editor.snippet_session.as_ref()
     }
 
     /// The choice provider of `_doInsert`: each option replaces the choice's range, sorted as given, then Tab moves on.
