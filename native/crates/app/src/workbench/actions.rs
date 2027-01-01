@@ -594,7 +594,7 @@ impl Workbench {
         drop(document);
         match scheme.as_str() {
             SEARCH_EDITOR_SCHEME => {
-                self.revert_search_editor(index, cx);
+                self.revert_search_editor(path, cx);
                 false
             }
             "untitled" => {

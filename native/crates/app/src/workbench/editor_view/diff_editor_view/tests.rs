@@ -129,6 +129,32 @@ fn closing_the_only_diff_tab_can_cancel_then_discard_the_modified_side(cx: &mut 
 }
 
 #[gpui::test]
+fn reverting_a_diff_uses_the_modified_search_editors_resource(cx: &mut TestAppContext) {
+    let (dir, workbench, _receiver, cx) = workbench_in("diff-search-revert", cx);
+    let modified = workbench.update_in(cx, |workbench, window, cx| {
+        drop(workbench.execute_command("search.action.openNewEditor", vec![json!({ "triggerSearch": false })], window, cx));
+        workbench.editors.active().unwrap().document().uri()
+    });
+    let original = file_uri(&dir.join("a.txt"));
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("_workbench.diff", vec![original, modified], window, cx)));
+    cx.run_until_parked();
+    type_at(&workbench, 0, "edited", cx);
+    workbench.update_in(cx, |workbench, window, cx| {
+        assert!(workbench.editors.active_diff().is_some());
+        assert!(workbench.editors.active().unwrap().is_dirty());
+        drop(workbench.execute_command("workbench.action.files.revert", Vec::new(), window, cx));
+    });
+    cx.run_until_parked();
+    workbench.read_with(cx, |workbench, _| {
+        let editor = workbench.editors.active().unwrap();
+        assert_eq!(editor.document().scheme, "search-editor");
+        assert!(!editor.is_dirty());
+        assert!(editor.document().lines[0].is_empty());
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui::test]
 fn swapping_a_diff_during_close_never_saves_or_closes_the_replacement(cx: &mut TestAppContext) {
     for (name, button) in [("diff-swap-save", 0), ("diff-swap-discard", 1)] {
         let (dir, workbench, id, cx) = dirty_diff(name, cx);
