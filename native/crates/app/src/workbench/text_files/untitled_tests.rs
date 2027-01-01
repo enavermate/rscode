@@ -1004,7 +1004,7 @@ fn save_as_checks_all_file_operations_before_starting_a_source_action(cx: &mut T
 
 #[gpui::test]
 fn save_as_rejects_an_unsafe_edit_before_changing_a_side_model_or_file(cx: &mut TestAppContext) {
-    for case in ["overwrite", "overwrite-new", "delete", "userdata", "query", "hardlink"] {
+    for case in ["overwrite", "overwrite-new", "delete", "userdata", "query", "hardlink", "cell"] {
         let mut s = untitled(&format!("save-as-rejected-{case}"), "{}", cx);
         let (source, target) = (s.dir.join("source.txt"), s.dir.join("saved.txt"));
         let (other, side) = (s.dir.join("other.txt"), s.dir.join("side.txt"));
@@ -1018,6 +1018,7 @@ fn save_as_rejects_an_unsafe_edit_before_changing_a_side_model_or_file(cx: &mut 
             "overwrite" => json!({ "newResource": uri, "options": { "overwrite": true } }),
             "overwrite-new" => json!({ "newResource": crate::editor::uri_value("file", &alias), "options": { "overwrite": true } }),
             "delete" => json!({ "oldResource": uri }),
+            "cell" => json!({ "resource": uri, "cellEdit": { "editType": 1, "index": 0, "count": 0, "cells": [] } }),
             "userdata" | "query" => {
                 let mut uri = crate::editor::uri_value(if case == "userdata" { "vscode-userdata" } else { "file" }, &alias);
                 uri["query"] = json!("version=1");

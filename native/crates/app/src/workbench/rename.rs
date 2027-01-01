@@ -819,8 +819,9 @@ fn allowed_in_save(guard: &SaveGuard, w: &Workbench, edit: &Value) -> bool {
         EditKind::Text => edit["textEdit"].is_object()
             && (edit["textEdit"]["insertAsSnippet"] != true || guard.allows_interactive_edits())
             && uri_parts(&edit["resource"]).is_ok_and(|(scheme, path)| guard.allows_text_edit(w, scheme, &path)),
-        EditKind::Cell => matches!(guard, SaveGuard::SaveAs(_)) && edit["cellEdit"].is_object()
-            && uri_parts(&edit["resource"]).is_ok_and(|(scheme, path)| !w.save_as_pending(scheme, &path) && guard.allows_text_edit(w, scheme, &path)),
+        // SaveActionModels cannot pin a notebook across a participant wait.
+        // Reject the whole batch before any earlier text or file edits run.
+        EditKind::Cell => false,
         EditKind::File => matches!(guard, SaveGuard::SaveAs(_)), // Checked as an ExclusiveCreate.
     }
 }
