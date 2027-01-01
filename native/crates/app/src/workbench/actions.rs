@@ -1,10 +1,10 @@
 //! Workbench actions in the command registry under their upstream ids: close, save and revert of the
 //! editor group (editorActions.ts, fileActions.ts, fileCommands.ts).
 
-use std::cell::Cell;
-use std::collections::{HashSet, VecDeque};
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use futures::channel::oneshot;
 use gpui::{Context, Window};
@@ -16,7 +16,7 @@ use super::host_requests::uri_parts;
 use super::search_editor_view::SEARCH_EDITOR_SCHEME;
 use super::text_files::SaveOptions;
 use crate::commands::Outcome;
-use crate::editor::OpenEditor;
+use crate::editor::{OpenEditor, TextModel};
 
 /// `MAX_CONFIRM_FILES` of platform/dialogs/common/dialogs.ts.
 const MAX_CONFIRM_FILES: usize = 10;
@@ -418,7 +418,19 @@ impl Workbench {
         if indices.is_empty() {
             return Outcome::done();
         }
-        let dirty: Vec<usize> = indices.iter().copied().filter(|&index| self.should_confirm_close(index)).collect();
+        // editorService.ts `getUniqueEditors` avoids repeated saves. Even different diff inputs can
+        // edit the same draft, so give each working copy one prompt slot in request order.
+        let mut prompt_by_copy = HashMap::new();
+        let mut dirty = Vec::new();
+        for &index in &indices {
+            if !self.should_confirm_close(index) { continue }
+            let copy = self.tab_working_copy(&self.editors.editors[index]);
+            prompt_by_copy.entry(Rc::as_ptr(&copy.model)).or_insert_with(|| {
+                let prompt = dirty.len();
+                dirty.push(index);
+                prompt
+            });
+        }
         // showSaveConfirm answers Don't Save without a dialog while extension tests run.
         if dirty.is_empty() || self.skip_dialogs {
             indices.sort_unstable();
@@ -428,12 +440,22 @@ impl Workbench {
         // editorGroupView.ts keeps the inputs across handleCloseConfirmation. A tab's
         // position can belong to another editor by the time the answer arrives.
         let group = self.editors.id;
-        let targets: Vec<_> = indices.iter().map(|&index| self.editors.editors[index].model_id).collect();
-        let (names, prompted): (Vec<_>, Vec<_>) = dirty.iter().map(|&index| {
+        let mut aliases = vec![Vec::new(); dirty.len()];
+        let target_tabs: HashMap<_, _> = indices.iter().map(|&index| {
+            let tab = &self.editors.editors[index];
+            let copy = self.tab_working_copy(tab);
+            let prompt = prompt_by_copy.get(&Rc::as_ptr(&copy.model)).copied();
+            if let Some(prompt) = prompt { aliases[prompt].push(tab.model_id); }
+            (tab.model_id, (Rc::downgrade(&copy.model), prompt))
+        }).collect();
+        let (names, prompted): (Vec<_>, Vec<_>) = dirty.into_iter().zip(aliases).map(|(index, tabs)| {
             let tab = &self.editors.editors[index];
             let editor = self.tab_working_copy(tab);
             let model = editor.text_model();
-            let origin = Rc::new(CloseOrigin { group, tab: tab.model_id, revision: Cell::new(model.version_id), scheme: model.document.scheme.clone(), path: model.document.path.clone(), rejected: Cell::new(false) });
+            let origin = Rc::new(CloseOrigin {
+                group, tabs, model: Rc::downgrade(&editor.model), revision: Cell::new(model.version_id),
+                scheme: model.document.scheme.clone(), path: model.document.path.clone(), rejected: Cell::new(false),
+            });
             (self.editor_name(editor), origin)
         }).unzip();
         let answer = self.show_save_confirm(&names, window, cx);
@@ -444,11 +466,11 @@ impl Workbench {
             if answer == ConfirmResult::Save {
                 for origin in &prompted {
                     let save = workbench.update(cx, |w, cx| {
-                        let Some(index) = w.close_tab_index(group, origin.tab) else { return Ok(None) };
+                        let Some(index) = origin.tabs.iter().find_map(|&tab| w.close_tab_index(group, tab)) else { return Ok(None) };
                         // Swapping the sides of a diff keeps its tab but changes the working copy.
-                        if origin.revision_in(w).is_none() { return Err(()) }
+                        if !origin.is_current(w) { return Err(()) }
                         let untitled = origin.scheme == "untitled";
-                        if untitled && (!origin.is_current(w) || !w.reserve_draft_close(origin)) {
+                        if untitled && !w.reserve_draft_close(origin) {
                             return Err(());
                         }
                         Ok(Some(w.save_group_editor(group, index, SaveOptions { close: untitled.then(|| origin.clone()), ..Default::default() }, cx)))
@@ -467,23 +489,29 @@ impl Workbench {
                     }
                     let targets = |w: &mut Workbench| {
                         let (mut close, mut discard, mut drafts) = (Vec::new(), Vec::new(), Vec::new());
+                        let mut handled = vec![false; prompted.len()];
                         for (index, editor) in w.editors.editors.iter().enumerate() {
-                            if !targets.contains(&editor.model_id) { continue }
-                            let origin = prompted.iter().find(|o| o.tab == editor.model_id);
-                            if origin.is_some_and(|origin| origin.revision_in(w).is_none()) { return None }
-                            if w.should_confirm_close(index) {
-                                let origin = origin?;
-                                let document = w.tab_working_copy(editor).document();
-                                if (answer == ConfirmResult::Save && document.scheme != "untitled") || !origin.is_current(w) {
-                                    return None;
-                                }
-                                if document.scheme == "untitled" {
-                                    drafts.push(document.path.clone());
-                                } else {
-                                    discard.push(index);
-                                }
-                            }
+                            let Some((expected, prompt)) = target_tabs.get(&editor.model_id) else { continue };
+                            let copy = w.tab_working_copy(editor);
+                            if !expected.ptr_eq(&Rc::downgrade(&copy.model)) { return None }
                             close.push(index);
+                            let needs_confirmation = w.should_confirm_close(index);
+                            let Some(prompt) = *prompt else {
+                                if needs_confirmation { return None } // The tab became dirty while we waited.
+                                continue;
+                            };
+                            let origin = &prompted[prompt];
+                            if !copy.document().is(&origin.scheme, &origin.path) { return None }
+                            if !needs_confirmation || handled[prompt] { continue }
+                            handled[prompt] = true;
+                            if (answer == ConfirmResult::Save && origin.scheme != "untitled") || !origin.is_current(w) {
+                                return None;
+                            }
+                            if origin.scheme == "untitled" {
+                                drafts.push(origin.path.clone());
+                            } else {
+                                discard.push(index);
+                            }
                         }
                         Some((close, discard, drafts))
                     };
@@ -619,10 +647,11 @@ impl Workbench {
     }
 }
 
-/// A close confirmation is for one tab and revision, not the current group, slot or URI.
+/// One confirmed working copy and its revision, shared by every prompted tab that edits it.
 pub(super) struct CloseOrigin {
     group: u32,
-    tab: u32,
+    tabs: Vec<u32>,
+    model: Weak<RefCell<TextModel>>,
     revision: Cell<u32>,
     scheme: String,
     pub(super) path: PathBuf,
@@ -631,8 +660,16 @@ pub(super) struct CloseOrigin {
 
 impl CloseOrigin {
     fn revision_in(&self, w: &Workbench) -> Option<u32> {
-        let index = w.close_tab_index(self.group, self.tab)?;
-        let model = w.group_working_copy(self.group, index).text_model();
+        // A tab may have gone away independently. Every remaining tab must still edit this copy,
+        // including while a Save As picker, a formatter or a source action is pending.
+        let mut current = None;
+        for &tab in &self.tabs {
+            let Some(index) = w.close_tab_index(self.group, tab) else { continue };
+            let copy = w.group_working_copy(self.group, index);
+            if !self.model.ptr_eq(&Rc::downgrade(&copy.model)) { return None }
+            current = Some(copy);
+        }
+        let model = current?.text_model();
         model.document.is(&self.scheme, &self.path).then_some(model.version_id)
     }
 

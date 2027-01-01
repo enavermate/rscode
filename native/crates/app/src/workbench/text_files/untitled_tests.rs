@@ -179,6 +179,141 @@ fn close_save_as(s: &mut Untitled<'_>, destination: Option<PathBuf>) {
     s.cx.run_until_parked();
 }
 
+/// Two different DiffEditorInputs, with the same untitled primary and no ordinary tab for it.
+fn draft_in_two_diffs<'a>(name: &str, cx: &'a mut TestAppContext) -> Untitled<'a> {
+    let mut s = untitled(name, r#"{ "window.dialogStyle": "custom", "files.trimTrailingWhitespace": true }"#, cx);
+    s.workbench.update(s.cx, |w, _| w.skip_dialogs = false);
+    let draft = s.create(json!({ "content": "draft   " }));
+    for file in ["a.txt", "b.txt"] {
+        let original = s.dir.join(file);
+        std::fs::write(&original, file).unwrap();
+        s.run("_workbench.diff", vec![crate::editor::uri_value("file", &original), crate::editor::uri_value("untitled", &draft), Value::Null, json!([null, { "pinned": true }])]);
+    }
+    s.read(|w| {
+        assert_eq!(w.editors.editors.len(), 2);
+        assert!(w.editors.editors.iter().all(|tab| w.editors.diffs.contains_key(&tab.model_id)));
+        assert!(std::rc::Rc::ptr_eq(&w.editors.tab_model(0).model, &w.editors.tab_model(1).model));
+    });
+    s
+}
+
+fn close_shared_draft(s: &mut Untitled<'_>, button: usize) {
+    s.run("workbench.action.closeAllEditors", vec![]);
+    let name = s.name("Untitled-1");
+    s.workbench.update(s.cx, |w, cx| {
+        assert_eq!(w.dialogs.len(), 1);
+        assert_eq!(w.dialogs[0].dialog.message, format!("Do you want to save the changes you made to {name}?"));
+        w.close_custom_dialog(button, cx);
+    });
+    s.cx.run_until_parked();
+}
+
+/// editorActions.ts AbstractCloseAllAction and editorService.ts save. A participant changes the
+/// shared revision before the file is written. One successful Save As closes both inputs.
+#[gpui::test]
+fn close_all_saves_the_untitled_side_of_two_diffs_once(cx: &mut TestAppContext) {
+    let mut s = draft_in_two_diffs("diff-close-save", cx);
+    for destination in [None, Some(s.dir.join("User"))] {
+        close_shared_draft(&mut s, 0);
+        s.cx.simulate_new_path_selection(|_| destination.clone());
+        s.cx.run_until_parked();
+        assert_eq!(s.read(|w| w.editors.editors.len()), 2);
+        assert!(s.is_dirty("Untitled-1"));
+        assert_eq!(s.read(|w| w.text_files.reverted_drafts.len()), 0);
+    }
+    s.set_value("Untitled-1", "ready   ");
+    let saved = s.dir.join("saved.txt");
+    close_shared_draft(&mut s, 0);
+    s.cx.simulate_new_path_selection(|_| Some(saved.clone()));
+    s.cx.run_until_parked();
+    assert_eq!(std::fs::read(saved).unwrap(), b"ready");
+    assert!(s.read(|w| w.editors.editors.is_empty()));
+    assert_eq!(s.read(|w| w.text_files.reverted_drafts.len()), 1);
+}
+
+#[gpui::test]
+fn a_swap_in_the_second_diff_vetoes_saving_the_shared_draft(cx: &mut TestAppContext) {
+    let mut s = draft_in_two_diffs("diff-close-swap", cx);
+    let saved = s.dir.join("saved.txt");
+    close_shared_draft(&mut s, 0);
+    s.run("workbench.action.compareEditor.swapSides", vec![]);
+    s.cx.simulate_new_path_selection(|_| Some(saved.clone()));
+    s.cx.run_until_parked();
+    assert!(!saved.exists());
+    s.read(|w| {
+        assert_eq!(w.editors.editors.len(), 2);
+        assert_eq!(w.editors.tab_model(0).document().lines[0], "draft   ");
+        assert_eq!(w.editors.tab_model(1).document().name(), "b.txt");
+    });
+}
+
+#[gpui::test]
+fn closing_shared_diffs_keeps_a_newer_draft_then_discards_it_once(cx: &mut TestAppContext) {
+    let mut s = draft_in_two_diffs("diff-close-edit", cx);
+    let saved = s.dir.join("saved.txt");
+    close_shared_draft(&mut s, 0);
+    s.set_value("Untitled-1", "newer");
+    s.cx.simulate_new_path_selection(|_| Some(saved.clone()));
+    s.cx.run_until_parked();
+    assert!(!saved.exists());
+    assert_eq!(s.read(|w| w.editors.editors.len()), 2);
+    assert_eq!(s.read(|w| w.editors.tab_model(1).document().lines[0].clone()), "newer");
+    close_shared_draft(&mut s, 1); // Don't Save
+    assert!(s.read(|w| w.editors.editors.is_empty()));
+    assert_eq!(s.read(|w| w.text_files.reverted_drafts.len()), 1);
+}
+
+#[gpui::test]
+fn close_all_saves_the_remaining_diff_when_the_first_tab_is_already_gone(cx: &mut TestAppContext) {
+    let mut s = draft_in_two_diffs("diff-close-gone", cx);
+    s.run("workbench.action.closeAllEditors", vec![]);
+    s.workbench.update(s.cx, |w, cx| {
+        w.editors.close(0);
+        w.editors_changed(cx);
+        w.close_custom_dialog(0, cx);
+    });
+    s.cx.run_until_parked();
+    let saved = s.dir.join("remaining.txt");
+    s.cx.simulate_new_path_selection(|_| Some(saved.clone()));
+    s.cx.run_until_parked();
+    assert_eq!(std::fs::read(saved).unwrap(), b"draft");
+    assert!(s.read(|w| w.editors.editors.is_empty()));
+}
+
+#[gpui::test]
+fn close_all_keeps_edits_to_the_first_draft_while_saving_another_with_the_same_name(cx: &mut TestAppContext) {
+    let mut s = draft_in_two_diffs("diff-close-distinct", cx);
+    s.new_untitled_file(None);
+    s.set_value("Untitled-2", "draft\nother");
+    assert_eq!(s.name("Untitled-1"), s.name("Untitled-2"));
+    s.run("workbench.action.closeAllEditors", vec![]);
+    s.workbench.update(s.cx, |w, cx| {
+        assert_eq!(w.dialogs[0].dialog.message, "Do you want to save the changes to the following 2 files?");
+        w.close_custom_dialog(0, cx);
+    });
+    s.cx.run_until_parked();
+    let (first, second) = (s.dir.join("first.txt"), s.dir.join("second.txt"));
+    s.cx.simulate_new_path_selection(|_| Some(first.clone()));
+    s.cx.run_until_parked();
+    assert_eq!(std::fs::read(first).unwrap(), b"draft");
+    s.set_value("Untitled-1", "edited after saving");
+    s.cx.simulate_new_path_selection(|_| Some(second.clone()));
+    s.cx.run_until_parked();
+    assert_eq!(std::fs::read(second).unwrap(), b"draft\nother");
+    assert_eq!(s.read(|w| w.editors.editors.len()), 3);
+    assert_eq!(s.read(|w| w.editors.tab_model(0).document().lines[0].clone()), "edited after saving");
+    assert_eq!(s.read(|w| w.text_files.reverted_drafts.len()), 0);
+}
+
+#[gpui::test]
+fn close_all_without_dialogs_reverts_a_shared_draft_once(cx: &mut TestAppContext) {
+    let mut s = draft_in_two_diffs("diff-close-no-dialogs", cx);
+    s.workbench.update(s.cx, |w, _| w.skip_dialogs = true);
+    s.run("workbench.action.closeAllEditors", vec![]);
+    assert!(s.read(|w| w.editors.editors.is_empty()));
+    assert_eq!(s.read(|w| w.text_files.reverted_drafts.len()), 1);
+}
+
 /// An extension may save a draft twice; the name is free after the first save, and a new draft takes it.
 #[gpui::test]
 fn a_second_save_dialog_of_a_saved_draft_leaves_the_new_draft_alone(cx: &mut TestAppContext) {
