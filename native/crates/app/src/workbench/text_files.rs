@@ -128,8 +128,11 @@ impl SaveGuard {
         }
     }
 
-    pub(super) fn is_destination(&self, path: &Path) -> bool {
-        matches!(self, Self::SaveAs(save) if path == save.target)
+    pub(super) fn destination(&self) -> Option<&Path> {
+        match self {
+            Self::SaveAs(save) => Some(&save.target),
+            Self::Close(_) => None,
+        }
     }
 
     pub(super) fn allows_interactive_edits(&self) -> bool {
@@ -1261,6 +1264,14 @@ impl Workbench {
             file: Rc::downgrade(&target_model.model), file_version: Cell::new(target_model.text_model().version_id),
             before, rejected: Cell::new(false),
         });
+        let pending = Rc::downgrade(&save);
+        save.before.undo_redo.borrow_mut().watch_staged_revision(&save.before.undo, move || {
+            // A source edit still needs rollback. Only a newer destination
+            // revision or a disposed destination makes restoration impossible.
+            let Some(save) = pending.upgrade() else { return true };
+            let Some(file) = save.file.upgrade() else { return true };
+            file.try_borrow().is_ok_and(|model| model.version_id != save.file_version.get())
+        });
         self.text_files.saving_as.retain(|pending| pending.strong_count() > 0);
         self.text_files.saving_as.push(Rc::downgrade(&save));
         self.update_model("file", &target, &text, false, cx);
@@ -1898,14 +1909,25 @@ fn save_disk_path(path: &Path) -> Option<PathBuf> {
 /// A missing leaf can be a new Save As target. A dangling symlink or an
 /// inaccessible file is not a missing leaf and must not bypass the identity check.
 fn check_save_action_paths(source: Option<&Path>, target: &Path, text: HashSet<PathBuf>, creates: Vec<PathBuf>) -> Option<()> {
+    fn resolve(path: &Path) -> Option<PathBuf> {
+        use std::path::{Component, Prefix};
+        let real = path.canonicalize().ok()?;
+        // Windows canonicalizes a local drive with a verbatim prefix. Accept it
+        // only on the resolved path. Check both the supplied path and any UNC
+        // share reached through a link, including the parent of a new file.
+        if !matches!(real.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::VerbatimDisk(_))) {
+            files::unc::check_unc_access(&real).ok()?;
+        }
+        Some(real)
+    }
+
     let inspect = |path: &Path| {
         if !path.is_absolute() { return None }
         files::unc::check_unc_access(path).ok()?;
         if std::fs::symlink_metadata(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) {
-            return Some((path.parent()?.canonicalize().ok()?.join(path.file_name()?), None));
+            return Some((resolve(path.parent()?)?.join(path.file_name()?), None));
         }
-        let real = path.canonicalize().ok()?;
-        files::unc::check_unc_access(&real).ok()?;
+        let real = resolve(path)?;
         let metadata = std::fs::metadata(&real).ok()?;
         if !metadata.is_file() { return None }
         #[cfg(unix)]

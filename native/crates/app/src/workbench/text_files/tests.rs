@@ -64,6 +64,36 @@ fn active_text(workbench: &gpui::Entity<Workbench>, cx: &mut VisualTestContext) 
     })
 }
 
+#[cfg(windows)]
+#[test]
+fn save_as_checks_local_file_uris_and_rejects_verbatim_input_and_hard_link_aliases() {
+    let dir = std::env::temp_dir().join(format!("rscode-save-as-drive-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (source, target, side) = (dir.join("source.txt"), dir.join("target.txt"), dir.join("side.txt"));
+    for path in [&source, &target, &side] {
+        std::fs::write(path, "text").unwrap();
+    }
+    let alias = dir.join("alias.txt");
+    std::fs::hard_link(&target, &alias).unwrap();
+
+    // Text edits and file operations take different paths from URI components to fsPath.
+    let text_path = |path: &Path| super::super::host_requests::uri_parts(&crate::editor::uri_value("file", path)).unwrap().1;
+    let new = dir.join("new.txt");
+    let edit = exthost::main_thread_bulk_edits::file_edit(&json!({ "newResource": crate::editor::uri_value("file", &new) })).unwrap();
+    let create = files::operations::ExclusiveCreate::from_edit(edit).unwrap().path();
+    let verbatim = side.canonicalize().unwrap();
+    files::unc::restrict_unc_access_on_this_thread(Some(&[]));
+    let local = super::check_save_action_paths(Some(&source), &target, [text_path(&side), text_path(&new)].into(), vec![create]);
+    let linked = super::check_save_action_paths(Some(&source), &target, [text_path(&alias)].into(), Vec::new());
+    let supplied = super::check_save_action_paths(Some(&source), &target, [verbatim].into(), Vec::new());
+    files::unc::restrict_unc_access_on_this_thread(None);
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(local, Some(()));
+    assert_eq!(linked, None);
+    assert_eq!(supplied, None);
+}
+
 #[gpui::test]
 fn new_untitled_files_are_named_by_their_first_line(cx: &mut TestAppContext) {
     let (dir, workbench, cx) = workbench_in("untitled", "{}", cx);

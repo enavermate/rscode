@@ -239,6 +239,63 @@ fn exclusive_create_undo_checks_identity_and_redo_preserves_the_original_bytes()
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn exclusive_undo_pins_an_unlinked_file_until_its_record_is_dropped() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = std::env::temp_dir().join(format!("files-undo-pin-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("side");
+    let edit = FileEdit::Create {
+        new: Resource::from_fs_path(&path), options: FileEditOptions::default(), contents: Some(b"same".to_vec()),
+    };
+    let mut fs = crate::disk::Disk;
+    let CreatedFile { mut undo, written } = ExclusiveCreate::from_edit(edit).unwrap().run(&mut fs, new_undo_group()).unwrap();
+    written.unwrap();
+    let original = std::fs::metadata(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let Some(ExclusiveUndo::Delete { pinned, .. }) = undo.exclusive.as_deref() else { panic!("missing exclusive undo") };
+    assert_eq!(pinned._inode.metadata().unwrap().nlink(), 0);
+    std::fs::write(&path, b"same").unwrap();
+    let replacement = std::fs::File::options().write(true).open(&path).unwrap();
+    replacement.set_modified(original.modified().unwrap()).unwrap();
+    assert_ne!(replacement.metadata().unwrap().ino(), original.ino());
+    assert!(undo.reverse(&mut fs).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"same");
+    drop(undo);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn exclusive_undo_reserves_capacity_before_writing_and_releases_it_on_error_or_drop() {
+    static COUNT: AtomicUsize = AtomicUsize::new(MAX_UNDO_PINS - 1);
+    let dir = std::env::temp_dir().join(format!("files-undo-limit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("first");
+    let other = dir.join("second");
+    let create = |path: &std::path::Path| ExclusiveUndo::create(&Resource::from_fs_path(path), b"text", UndoPinSlot::acquire(&COUNT)?);
+    let (first, written) = create(&path).unwrap();
+    written.unwrap();
+    assert!(create(&other).is_err());
+    assert!(!other.exists());
+    drop(first);
+    assert!(create(&path).is_err(), "the original file still exists");
+    let (second, written) = create(&other).unwrap();
+    written.unwrap();
+    let mut entry = second;
+    let options = FileEditOptions { skip_trash_bin: Some(true), ..FileEditOptions::default() };
+    let mut edit = FileEdit::Delete { old: Resource::from_fs_path(&other), options, undoes_create: false };
+    entry.reverse(&mut edit, &mut crate::disk::Disk).unwrap();
+    assert_eq!(COUNT.load(Ordering::Relaxed), MAX_UNDO_PINS - 1);
+    assert!(!other.exists());
+    entry.reverse(&mut edit, &mut crate::disk::Disk).unwrap();
+    assert_eq!(std::fs::read(&other).unwrap(), b"text");
+    drop(entry);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A dangling link reports exists() == false. Only the exclusive open prevents
 /// writing through one installed after the workbench checked the new resource.
 #[cfg(unix)]

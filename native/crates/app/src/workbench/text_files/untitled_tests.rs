@@ -1367,6 +1367,43 @@ fn save_as_rejects_an_action_requiring_confirmation_before_applying_any_edits(cx
 }
 
 #[gpui::test]
+fn a_peer_can_undo_while_the_superseded_save_as_formatter_is_pending(cx: &mut TestAppContext) {
+    let mut s = draft_in_two_diffs("save-as-peer-undo", cx);
+    let target = s.dir.join("target.txt");
+    let peer = s.dir.join("peer.txt");
+    std::fs::write(&target, "original").unwrap();
+    std::fs::write(&peer, "peer").unwrap();
+    s.workbench.update_in(s.cx, |w, window, cx| {
+        w.open_file(target.clone(), true, window, cx);
+        w.open_file(peer.clone(), true, window, cx);
+        let insert = json!({ "range": { "startLineNumber": 1, "startColumn": 1, "endLineNumber": 1, "endColumn": 1 }, "text": "old " });
+        let edits = json!([
+            { "resource": crate::editor::uri_value("file", &target), "textEdit": insert },
+            { "resource": crate::editor::uri_value("file", &peer), "textEdit": insert }
+        ]);
+        w.apply_workspace_text_edits(&edits, &Value::Null, 0, Some("Both"), cx).unwrap();
+    });
+    format_save_all(&mut s);
+    let mut save = s.workbench.update(s.cx, |w, cx| w.do_save_as("untitled", Path::new("Untitled-1"), target.clone(), Default::default(), cx));
+    s.cx.run_until_parked();
+    let formatter = pending_formatter(&s);
+    s.run("undo", vec![]);
+    s.read(|w| assert_eq!(w.editors.model("file", &peer).unwrap().document().lines[0], "old peer"));
+    s.workbench.update(s.cx, |w, cx| w.update_model("file", &target, "newer", false, cx));
+    s.run("undo", vec![]);
+    s.read(|w| {
+        assert_eq!(w.editors.model("file", &peer).unwrap().document().lines[0], "peer");
+        assert_eq!(w.editors.model("file", &target).unwrap().document().lines[0], "newer");
+    });
+    assert!(save.try_recv().unwrap().is_none());
+    formatter.reply.unwrap().send(Ok(json!([]))).unwrap();
+    s.cx.run_until_parked();
+    assert_eq!(save.try_recv().unwrap(), Some(false));
+    s.read(|w| assert_eq!(w.editors.model("file", &target).unwrap().document().lines[0], "newer"));
+    assert_eq!(std::fs::read(&target).unwrap(), b"original");
+}
+
+#[gpui::test]
 fn save_all_does_not_save_over_edits_to_the_target_while_the_formatter_is_pending(cx: &mut TestAppContext) {
     let mut s = draft_in_two_diffs("diff-save-all-target-changed", cx);
     format_save_all(&mut s);

@@ -2,6 +2,8 @@
 //! (workbench/contrib/bulkEdit/browser/bulkFileEdits.ts): file operations that run the file operation participants
 //! first and report themselves after, and the workspace edits built from them with their undo.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use serde::{Deserialize, Serialize};
 
 use crate::{DIRECTORY, FILE, FileSystem, Mode, Resource, Result, TRASH};
@@ -182,6 +184,7 @@ impl FileEdit {
 /// One local CreateOperation for a guarded save. Never run other participants or
 /// reload a model that may have opened since the workbench checked this path.
 pub struct ExclusiveCreate {
+    slot: UndoPinSlot,
     resource: Resource,
     options: FileEditOptions,
     contents: Option<Vec<u8>>,
@@ -204,7 +207,8 @@ impl ExclusiveCreate {
         }
         let path = crate::disk::fs_path(&new);
         if !path.is_absolute() || path.file_name().is_none() { return None }
-        Some(Self { resource: new, options, contents })
+        // The entire action is prepared before any edit. Reserve all its slots now.
+        Some(Self { resource: new, options, contents, slot: UndoPinSlot::acquire(&UNDO_PINS).ok()? })
     }
 
     pub fn path(&self) -> std::path::PathBuf {
@@ -214,11 +218,52 @@ impl ExclusiveCreate {
     /// bulkFileEdits.ts CreateOperation's encoding and inverse, with exclusive
     /// creation at the actual open, even if a link appeared after preflight.
     pub fn run(self, fs: &mut impl WorkingCopyFiles, group: u64) -> Result<CreatedFile> {
-        let Self { resource, options, contents } = self;
+        let Self { resource, options, contents, slot } = self;
         let bytes = contents.unwrap_or_else(|| fs.empty_file(&resource));
-        let (exclusive, written) = ExclusiveUndo::create(&resource, &bytes)?;
+        let (exclusive, written) = ExclusiveUndo::create(&resource, &bytes, slot)?;
         let inverse = FileEdit::Delete { old: resource, options, undoes_create: false };
         Ok(CreatedFile { undo: FileUndo { operations: vec![vec![inverse]], group, exclusive: Some(Box::new(exclusive)) }, written })
+    }
+}
+
+/// These are long-lived Undo records. Bound their descriptors independently of
+/// transient Save As targets. Exhaustion must fail before creating another file.
+const MAX_UNDO_PINS: usize = 32;
+static UNDO_PINS: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Debug)]
+struct UndoPinSlot(&'static AtomicUsize);
+
+impl UndoPinSlot {
+    fn acquire(used: &'static AtomicUsize) -> Result<Self> {
+        let slot = Self(used);
+        // Only the number of open slots is shared. Drop also rolls back a failed reservation.
+        if used.fetch_add(1, Ordering::Relaxed) >= MAX_UNDO_PINS {
+            return Err(crate::plain_error("Too many created files are pending undo."));
+        }
+        Ok(slot)
+    }
+}
+
+impl Drop for UndoPinSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug)]
+struct CreatedRevision {
+    revision: crate::disk::FileRevision,
+    // A Unix (device, inode) pair can be reused as soon as the last link and
+    // descriptor go away. On Windows the revision itself owns a file handle.
+    #[cfg(unix)]
+    _inode: std::fs::File,
+    _slot: UndoPinSlot,
+}
+
+impl PartialEq for CreatedRevision {
+    fn eq(&self, other: &Self) -> bool {
+        self.revision == other.revision
     }
 }
 
@@ -226,7 +271,7 @@ impl ExclusiveCreate {
 /// and a content fingerprint until Undo, then the actual bytes needed by Redo.
 #[derive(Debug, PartialEq)]
 enum ExclusiveUndo {
-    Delete { revision: crate::disk::FileRevision, fingerprint: u64 },
+    Delete { pinned: CreatedRevision, fingerprint: u64 },
     Create,
     Unverified,
 }
@@ -239,7 +284,7 @@ impl ExclusiveUndo {
         hash.finish()
     }
 
-    fn create(resource: &Resource, bytes: &[u8]) -> Result<(Self, Result<()>)> {
+    fn create(resource: &Resource, bytes: &[u8], slot: UndoPinSlot) -> Result<(Self, Result<()>)> {
         use std::io::{Seek, Write};
         let path = crate::disk::path(resource)?;
         let mut file = std::fs::File::create_new(&path).map_err(|error| crate::disk::io_error(error, "open", &path))?;
@@ -265,13 +310,26 @@ impl ExclusiveUndo {
             let error = crate::plain_error(format!("{} has changed in the meantime", resource.for_error()));
             return Ok((Self::Unverified, written.and(Err(error))));
         }
-        Ok((Self::Delete { revision, fingerprint: Self::fingerprint(bytes) }, written))
+        // Prefer a read-only pin so a generated executable can run. Check it
+        // while the writer still pins the original inode, including on unlink.
+        #[cfg(unix)]
+        let inode = crate::disk::open_regular(&path, false).ok()
+            .filter(|pin| crate::disk::FileRevision::from_file(pin).is_ok_and(|now| now == revision))
+            .unwrap_or(file);
+        let pinned = CreatedRevision {
+            revision,
+            #[cfg(unix)]
+            _inode: inode,
+            _slot: slot,
+        };
+        Ok((Self::Delete { pinned, fingerprint: Self::fingerprint(bytes) }, written))
     }
 
     fn reverse(&mut self, edit: &mut FileEdit, fs: &mut impl WorkingCopyFiles) -> Result<()> {
         use std::io::Read;
         match (&*self, &*edit) {
-            (Self::Delete { revision, fingerprint }, FileEdit::Delete { old, options, .. }) => {
+            (Self::Delete { pinned, fingerprint }, FileEdit::Delete { old, options, .. }) => {
+                let revision = &pinned.revision;
                 let path = crate::disk::path(old)?;
                 let changed = || crate::plain_error(format!("{} has changed in the meantime", old.for_error()));
                 let file = crate::disk::open_regular(&path, false).map_err(|error| crate::disk::io_error(error, "open", &path))?;
@@ -291,7 +349,7 @@ impl ExclusiveUndo {
                 Ok(())
             }
             (Self::Create, FileEdit::Create { new, options, contents: Some(bytes) }) => {
-                let (next, written) = Self::create(new, bytes)?;
+                let (next, written) = Self::create(new, bytes, UndoPinSlot::acquire(&UNDO_PINS)?)?;
                 if written.is_ok() {
                     fs.notify_file_operation(FileOperation::Create, &[SourceTarget { source: None, target: new.clone() }]);
                 }

@@ -1,8 +1,9 @@
 //! rename.ts and renameWidget.ts: F2 asks the providers where the symbol at the cursor is (`prepareRename`), shows the
 //! rename input over it, and applies the providers' workspace edit for the typed name.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use exthost::main_thread_bulk_edits::{EditKind, file_edit, kind};
 use files::operations::ExclusiveCreate;
@@ -490,19 +491,14 @@ impl Workbench {
 /// The text edits' undo element is `label`, "Workspace Edit" without one.
 pub(super) async fn apply_workspace_edit(workbench: &WeakEntity<Workbench>, cx: &mut AsyncApp, dto: &Value, label: Option<&str>, guard: Option<&SaveGuard>) -> Result<(), String> {
     let undo_group = files::operations::new_undo_group();
-    let edits = dto["edits"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let (batch, creates) = match guard {
+        Some(guard) => prepare_save_edits(&dto["edits"], guard.destination())?,
+        None => (Cow::Borrowed(&dto["edits"]), Vec::new()),
+    };
+    let edits = batch.as_array().map(Vec::as_slice).unwrap_or_default();
     let message = |error: Value| error["message"].as_str().unwrap_or_default().to_owned();
-    let mut creates = Vec::new();
     let mut models = SaveActionModels::default();
     if let Some(guard) = guard {
-        for edit in edits.iter().filter(|edit| kind(edit) == EditKind::File) {
-            let file = file_edit(edit).map_err(|error| error.message)?;
-            let Some(create) = ExclusiveCreate::from_edit(file) else { return Err("Canceled".to_owned()) };
-            if edit["newResource"]["fragment"].as_str().is_some_and(|fragment| !fragment.is_empty()) {
-                return Err("Canceled".to_owned());
-            }
-            creates.push(create);
-        }
         let text = edited_files(guard, edits)?;
         if !text.is_empty() {
             models = workbench.update(cx, |w, _| SaveActionModels::capture(w, &text)).map_err(|error| error.to_string())?;
@@ -523,9 +519,9 @@ pub(super) async fn apply_workspace_edit(workbench: &WeakEntity<Workbench>, cx: 
     for group in edits.chunk_by(|a, b| kind(a) == kind(b)) {
         if let Some(guard) = guard {
             if kind(&group[0]) == EditKind::File {
-                for _ in group {
+                for edit in group {
                     let create = creates.next().expect("preflight prepared every file edit");
-                    create_in_save(workbench, cx, guard, &models, create, undo_group).await?;
+                    create_in_save(workbench, cx, guard, &models, create, &edit["newResource"]["path"], undo_group).await?;
                 }
                 after_create = true;
                 continue;
@@ -545,12 +541,12 @@ pub(super) async fn apply_workspace_edit(workbench: &WeakEntity<Workbench>, cx: 
             }
             match kind(&group[0]) {
                 EditKind::Text => {
-                    let batch;
+                    let subset;
                     let text = if group.len() == edits.len() {
-                        &dto["edits"]
+                        batch.as_ref()
                     } else {
-                        batch = json!(group);
-                        &batch
+                        subset = json!(group);
+                        &subset
                     };
                     w.apply_workspace_text_edits(text, &Value::Null, undo_group, label, cx).map_err(message)?;
                     if let Some(guard) = guard {
@@ -576,20 +572,62 @@ pub(super) async fn apply_workspace_edit(workbench: &WeakEntity<Workbench>, cx: 
     Ok(())
 }
 
-/// Keep the same resource identity as bulk_text_edits. The user-data provider
-/// also writes on disk but drops the query that is part of the model's key.
+/// Validate the whole action before applying its first edit. Keep the host
+/// batch borrowed unless a UNC host needs the destination model's casing.
+fn prepare_save_edits<'a>(edits: &'a Value, target: Option<&Path>) -> Result<(Cow<'a, Value>, Vec<ExclusiveCreate>), String> {
+    let mut batch = Cow::Borrowed(edits);
+    let mut creates = Vec::new();
+    for (index, edit) in edits.as_array().into_iter().flatten().enumerate() {
+        let (uri, destination) = if kind(edit) == EditKind::File {
+            let file = file_edit(edit).map_err(|error| error.message)?;
+            let Some(create) = ExclusiveCreate::from_edit(file) else { return Err("Canceled".to_owned()) };
+            creates.push(create);
+            (&edit["newResource"], None)
+        } else {
+            let uri = &edit["resource"];
+            // Only a closing draft tracks an untitled model across waits.
+            if target.is_none() && uri["scheme"] == "untitled" { continue }
+            (uri, target)
+        };
+        if let Some(host) = save_edit_authority(uri, destination)? {
+            batch.to_mut()[index]["resource"]["authority"] = host.into();
+        }
+    }
+    Ok((batch, creates))
+}
+
+/// Only the selected Windows UNC file may have an authority. URI.toString
+/// folds the host, so return its original spelling for the staged model lookup.
+fn save_edit_authority(uri: &Value, target: Option<&Path>) -> Result<Option<String>, String> {
+    use std::path::{Component, Prefix};
+    if uri["scheme"] != "file" || ["query", "fragment"].iter().any(|key| uri[*key].as_str().is_some_and(|value| !value.is_empty())) {
+        return Err("Canceled".to_owned());
+    }
+    let host = uri["authority"].as_str().unwrap_or_default();
+    let path = uri["path"].as_str().unwrap_or_default();
+    if host.is_empty() {
+        // A raw UNC path in the path component is not a local file URI.
+        if cfg!(windows) && path.starts_with(['/', '\\']) && path[1..].starts_with(['/', '\\']) { return Err("Canceled".to_owned()) }
+        return Ok(None);
+    }
+    let Some(target) = target.filter(|target| {
+        matches!(target.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::UNC(..)))
+    }) else {
+        return Err("Canceled".to_owned());
+    };
+    let selected = crate::uri::Uri::file(&target.to_string_lossy());
+    if path != selected.path || host.to_lowercase() != selected.authority.to_lowercase() || !files::unc::is_unc_access_allowed(target) {
+        return Err("Canceled".to_owned());
+    }
+    Ok((host != selected.authority).then_some(selected.authority))
+}
+
+/// Keep the same resource identity as bulk_text_edits after preflight.
 fn edited_files(guard: &SaveGuard, edits: &[Value]) -> Result<HashSet<PathBuf>, String> {
     let mut paths = HashSet::new();
     for edit in edits.iter().filter(|edit| kind(edit) != EditKind::File) {
-        let uri = &edit["resource"];
-        let (scheme, path) = super::host_requests::uri_parts(uri).map_err(|_| "Canceled".to_owned())?;
-        // Only a closing draft tracks an untitled model across waits. The
-        // normal Save As side-model guard only follows local file revisions.
-        if matches!(guard, SaveGuard::Close(_)) && scheme == "untitled" { continue }
-        if scheme != "file" || ["authority", "query", "fragment"].iter().any(|key| uri[*key].as_str().is_some_and(|value| !value.is_empty())) {
-            return Err("Canceled".to_owned());
-        }
-        if !guard.is_destination(&path) { paths.insert(path); }
+        let (scheme, path) = super::host_requests::uri_parts(&edit["resource"]).map_err(|_| "Canceled".to_owned())?;
+        if scheme == "file" && guard.destination() != Some(path.as_path()) { paths.insert(path); }
     }
     Ok(paths)
 }
@@ -618,7 +656,7 @@ async fn load_save_text(workbench: &WeakEntity<Workbench>, cx: &mut AsyncApp, gu
     }).map_err(|error| error.to_string())?
 }
 
-async fn create_in_save(workbench: &WeakEntity<Workbench>, cx: &mut AsyncApp, guard: &SaveGuard, models: &SaveActionModels, create: ExclusiveCreate, group: u64) -> Result<(), String> {
+async fn create_in_save(workbench: &WeakEntity<Workbench>, cx: &mut AsyncApp, guard: &SaveGuard, models: &SaveActionModels, create: ExclusiveCreate, uri_path: &Value, group: u64) -> Result<(), String> {
     let path = create.path();
     let receiver = workbench.update(cx, |w, _| {
         if !guard.is_current(w) || !models.is_current(w) || !guard.allows_create(w, &path) { return None }
@@ -631,9 +669,12 @@ async fn create_in_save(workbench: &WeakEntity<Workbench>, cx: &mut AsyncApp, gu
     let current = workbench.update(cx, |w, _| {
         w.push_file_undo(undo);
         if written.is_ok() {
-            // Report the create to extensions without reloading any live side model.
+            // Report the create without reloading any live side model. Use the
+            // supplied URI path because fsPath lowercases the Windows drive.
+            let mut target = crate::editor::uri_value("file", &path);
+            if cfg!(windows) { target["path"].clone_from(uri_path); }
             w.host.send("ExtHostFileSystemEventService", "$onDidRunFileOperation", vec![
-                json!(files::operations::FileOperation::Create as u8), json!([{ "target": crate::editor::uri_value("file", &path) }]),
+                json!(files::operations::FileOperation::Create as u8), json!([{ "target": target }]),
             ]);
         }
         guard.is_current(w) && models.is_current(w) && guard.allows_create(w, &path)

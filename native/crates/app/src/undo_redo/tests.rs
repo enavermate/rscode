@@ -168,6 +168,38 @@ fn peer_undo_during_staging_preserves_the_shared_past_and_local_redo() {
 }
 
 #[test]
+fn a_changed_destination_unblocks_peer_undo_or_redo_before_the_save_replies() {
+    for future in [false, true] {
+        let mut service = UndoRedoService::default();
+        let split = TestElement { name: "both", parts: vec![("a", "first"), ("b", "second")] };
+        service.push("batch".into(), resources(&["a", "b"]), 0, 0, false, split);
+        if future {
+            assert_eq!(undo(&mut service, "a"), ["confirm batch in 2 files", "undo both"]);
+        }
+        let save = service.stage_snapshot("a").unwrap();
+        let changed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let current = changed.clone();
+        service.watch_staged_revision(&save, move || current.get());
+        service.push("stage".into(), resources(&["a"]), 0, 0, false, element("stage"));
+        if future {
+            assert!(redo(&mut service, "b").is_empty());
+        } else {
+            assert!(undo(&mut service, "b").is_empty());
+        }
+        service.push("newer".into(), resources(&["a"]), 0, 0, false, element("newer"));
+        changed.set(true);
+        if future {
+            assert_eq!(redo(&mut service, "b"), ["redo second"]);
+        } else {
+            assert_eq!(undo(&mut service, "b"), ["undo second"]);
+        }
+        assert!(!service.restore_staged_snapshot(&save));
+        service.finish_staging(&save);
+        assert_eq!(undo(&mut service, "a"), ["undo newer"]);
+    }
+}
+
+#[test]
 fn a_pending_undo_this_file_cannot_split_a_staged_past_without_redo() {
     let mut service = UndoRedoService::default();
     let split = TestElement { name: "both", parts: vec![("a", "first"), ("b", "second")] };
@@ -296,6 +328,41 @@ fn restore_snapshot_preserves_elements_that_match_the_snapshot() {
     let (past, future) = service.elements("test.txt");
     assert_eq!(past.iter().map(|element| element.name).collect::<Vec<_>>(), ["1", "2", "3"]);
     assert!(future.is_empty());
+}
+
+#[test]
+fn restoring_a_snapshot_drops_the_redo_branch_after_a_past_mismatch() {
+    for keep_prefix in [false, true] {
+        let mut service = UndoRedoService::default();
+        if keep_prefix {
+            service.push("prefix".into(), resources(&["a"]), 0, 0, false, element("prefix"));
+        }
+        let snapshot = service.create_snapshot("a");
+        for name in ["saved", "one", "two"] {
+            service.push(name.into(), resources(&["a"]), 0, 0, false, element(name));
+        }
+        assert_eq!(undo(&mut service, "a"), ["undo two"]);
+        assert_eq!(undo(&mut service, "a"), ["undo one"]);
+        service.restore_snapshot(&snapshot);
+        assert_eq!(service.create_snapshot("a"), snapshot);
+        assert_eq!(service.has_elements("a"), keep_prefix);
+        assert!(!service.can_redo("a"));
+    }
+}
+
+#[test]
+fn rollback_restores_the_original_redo_after_undoing_a_staged_edit() {
+    let mut service = UndoRedoService::default();
+    service.push("original".into(), resources(&["a"]), 0, 0, false, element("original"));
+    assert_eq!(undo(&mut service, "a"), ["undo original"]);
+    let save = service.stage_snapshot("a").unwrap();
+    service.push("stage".into(), resources(&["a"]), 0, 0, false, element("stage"));
+    service.push("format".into(), resources(&["a"]), 0, 0, false, element("format"));
+    assert_eq!(undo(&mut service, "a"), ["undo format"]);
+    assert!(service.restore_staged_snapshot(&save));
+    service.finish_staging(&save);
+    assert_eq!(service.create_snapshot("a"), save.before);
+    assert_eq!(redo(&mut service, "a"), ["redo original"]);
 }
 
 #[test]

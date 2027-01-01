@@ -79,6 +79,7 @@ pub(crate) struct StagedSnapshot {
 struct StagedStack {
     id: u64,
     future: Vec<u64>,
+    superseded: Option<Box<dyn Fn() -> bool>>,
 }
 
 /// What the caller does next for an undo or redo.
@@ -339,14 +340,27 @@ impl<E: Split> UndoRedoService<E> {
         if self.staged.contains_key(key) { return None }
         let id = self.next_id;
         self.next_id += 1;
-        self.staged.insert(key.to_owned(), StagedStack { id, future: Vec::new() });
+        self.staged.insert(key.to_owned(), StagedStack { id, future: Vec::new(), superseded: None });
         Some(StagedSnapshot { before: self.create_snapshot(key), id })
+    }
+
+    /// The workbench owns the model revision. Consult it only when a peer wants
+    /// the original workspace edit, after the current participant has finished editing.
+    pub(crate) fn watch_staged_revision(&mut self, save: &StagedSnapshot, superseded: impl Fn() -> bool + 'static) {
+        if let Some(stack) = self.staged.get_mut(&save.before.key).filter(|stack| stack.id == save.id) {
+            stack.superseded = Some(Box::new(superseded));
+        }
     }
 
     /// Apply the usual branch change unless rollback already put the future back.
     pub(crate) fn finish_staging(&mut self, save: &StagedSnapshot) {
         let key = save.before.key.as_str();
-        if self.staged.get(key).is_none_or(|stack| stack.id != save.id) { return }
+        if self.staged.get(key).is_some_and(|stack| stack.id == save.id) {
+            self.release_staged_stack(key);
+        }
+    }
+
+    fn release_staged_stack(&mut self, key: &str) {
         let Some(held) = self.staged.remove(key).filter(|stack| !stack.future.is_empty()) else { return };
         let label = self.stacks[key].label.clone();
         for id in held.future {
@@ -398,8 +412,10 @@ impl<E: Split> UndoRedoService<E> {
         }
         if let Some(after) = remove_past_after {
             stack.past.truncate(after);
-        }
-        if let Some(before) = remove_future_before {
+            // Every redo depends on that discarded past. The loop above
+            // already included all of them in the removed resources.
+            stack.future.clear();
+        } else if let Some(before) = remove_future_before {
             stack.future.drain(..=before);
         }
         // Restore only the exact branch that followed the surviving past. A peer may
@@ -644,8 +660,18 @@ impl<E: Split> UndoRedoService<E> {
 
     // A peer must not split an original workspace edit (or flush all its
     // stacks) because staged text temporarily hides its past or future.
-    fn workspace_staged(&self, id: u64, snapshot: &[(String, Option<u64>)]) -> bool {
-        !self.staged.is_empty() && snapshot.iter().any(|(key, _)| self.staged.get(key).is_some_and(|save| id < save.id))
+    fn workspace_staged(&mut self, id: u64, snapshot: &[(String, Option<u64>)]) -> bool {
+        if self.staged.is_empty() { return false }
+        for (key, _) in snapshot {
+            let Some(save) = self.staged.get(key).filter(|save| id < save.id) else { continue };
+            if !save.superseded.as_ref().is_some_and(|check| check()) {
+                return true;
+            }
+            // The newer edit already prevents rollback. Keep its branch and
+            // let the peer use the normal workspace split rules immediately.
+            self.release_staged_stack(key);
+        }
+        false
     }
 
     /// `_checkWorkspaceUndo` / `_checkWorkspaceRedo`: `None` when the element can run in every resource, else
