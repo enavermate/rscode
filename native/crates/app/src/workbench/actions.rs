@@ -662,14 +662,21 @@ pub(super) fn file_names_message(names: &[String]) -> String {
 /// a successful no-op cannot mask a lookup failure. Closing must leave that neighbour in place.
 #[cfg(test)]
 pub(super) fn check_published_tab_commands(workbench: &gpui::Entity<Workbench>, cx: &mut gpui::VisualTestContext) {
+    let id = workbench.read_with(cx, |w, _| {
+        w.host.published_tab_id(w.editors.id, w.editors.active_tab().unwrap()).expect("a published tab").to_owned()
+    });
+    check_tab_commands_by_id(workbench, &id, cx);
+}
+
+#[cfg(test)]
+pub(super) fn check_tab_commands_by_id(workbench: &gpui::Entity<Workbench>, id: &str, cx: &mut gpui::VisualTestContext) {
     use serde_json::json;
-    let (tab, id) = workbench.update_in(cx, |w, window, cx| {
+    let tab = workbench.update_in(cx, |w, window, cx| {
         let tab = w.editors.active_tab().unwrap();
-        let id = w.host.published_tab_id(w.editors.id, tab).expect("a published tab").to_owned();
         assert_ne!(id, crate::host_sync::tab_id(w.editors.id, tab), "a non-file input has its own ID");
         let model = tab.model_id;
         drop(w.execute_command("workbench.action.files.newUntitledFile", Vec::new(), window, cx));
-        (model, id)
+        model
     });
     cx.run_until_parked();
     let tabs = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |w, _| {

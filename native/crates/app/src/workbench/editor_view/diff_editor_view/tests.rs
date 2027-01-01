@@ -55,18 +55,8 @@ fn the_host_moves_and_closes_a_diff_tab_by_its_id(cx: &mut TestAppContext) {
     workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("_workbench.diff", vec![a, b, json!("DIFF")], window, cx)));
     cx.run_until_parked();
     let opened = tab_operations(&receiver).into_iter().rfind(|operation| operation["kind"] == 0).unwrap();
-    let id = opened["tabDto"]["id"].clone();
-    let request = |method: &str, args: Vec<Value>, cx: &mut VisualTestContext| {
-        let request = exthost::session::ForwardedRequest { req: 1, proxy: "MainThreadEditorTabs", method: method.into(), args };
-        let outcome = workbench.update_in(cx, |workbench, window, cx| workbench.handle_host_request(request, window, cx));
-        let crate::commands::Outcome::Ready(result) = outcome else { panic!("{method} waits") };
-        result
-    };
-
-    assert_eq!(request("$moveTab", vec![id.clone(), json!(0), json!(0)], cx), Ok(json!(null)), "the diff tab is found by its id");
-    assert_eq!(request("$closeTab", vec![json!([id])], cx), Ok(json!(true)));
-    cx.run_until_parked();
-    assert!(workbench.read_with(cx, |workbench, _| workbench.editors.editors.is_empty()), "the diff tab closes");
+    let id = opened["tabDto"]["id"].as_str().expect("the diff tab was published");
+    crate::workbench::actions::check_tab_commands_by_id(&workbench, id, cx);
 }
 
 #[gpui::test]
