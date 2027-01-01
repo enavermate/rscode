@@ -482,7 +482,7 @@ impl Workbench {
     }
 
     /// `try_open_document` for a file that was read already.
-    pub(super) fn open_read_model(&mut self, scheme: &str, path: &Path, read: std::io::Result<(Option<Stat>, Vec<u8>)>, cx: &mut Context<Self>) -> HostResult {
+    fn open_read_model(&mut self, scheme: &str, path: &Path, read: std::io::Result<(Option<Stat>, Vec<u8>)>, cx: &mut Context<Self>) -> HostResult {
         // Another open may have made the model meanwhile.
         if self.editors.model(scheme, path).is_some() {
             return Ok(Value::Null);
@@ -709,7 +709,7 @@ impl Workbench {
         let Some(model) = self.editors.model_mut(scheme, path) else { return Ok(saved_already(false)) };
         // textFileService.ts `save`: an untitled model saves as its associated file, or as the path the save dialog picks.
         if scheme == "untitled" && model.text_model().associated_file && (self.skip_dialogs || !path.exists()) {
-            return Ok(self.do_save_as(scheme, path, path.clone(), Default::default(), cx));
+            return Ok(saved_already(self.do_save_as(scheme, path, path.clone(), Default::default(), cx)));
         }
         Ok(self.save_model(scheme.to_string(), path.clone(), SaveReason::Explicit, cx))
     }

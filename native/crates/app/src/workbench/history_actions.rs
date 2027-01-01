@@ -235,7 +235,7 @@ impl Workbench {
 
     /// historyService.ts `onEditorClosed`: a closed file editor can be reopened (not one replaced or moved).
     pub(super) fn remember_closed_editor(&mut self, editor: ClosedEditor) {
-        self.history.closed.retain(|closed| (&closed.scheme, &closed.path, &closed.secondary) != (&editor.scheme, &editor.path, &editor.secondary));
+        self.history.closed.retain(|closed| (&closed.scheme, &closed.path) != (&editor.scheme, &editor.path));
         self.history.closed.push(editor);
         if self.history.closed.len() > MAX_RECENTLY_CLOSED {
             self.history.closed.remove(0);
@@ -245,55 +245,22 @@ impl Workbench {
     /// `reopenLastClosedEditor`: the last closed editor not open in the active group, pinned, at its old index.
     fn reopen_closed_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         while let Some(closed) = self.history.closed.pop() {
-            // `doReopenLastClosedEditor` checks activeGroup.contains before choosing
-            // where to open. SideBySideEditorInput.matches compares both resources.
-            let contains = |group| self.editors.group_tabs(group).0.iter().any(|tab| {
-                if !tab.document().is_on_disk(&closed.scheme, &closed.path) { return false }
-                let side = self.editors.side_by_sides.get(&tab.model_id).and_then(|side| self.editors.group_active_tab(*side));
-                match (closed.secondary.as_deref(), side) {
-                    (None, None) => true,
-                    (Some(path), Some(side)) => side.document().path == path,
-                    _ => false,
-                }
-            });
-            if contains(self.editors.id) || !closed.path.exists() { continue }
+            if self.editors.find(&closed.scheme, &closed.path).is_some() || !closed.path.exists() {
+                continue;
+            }
             if closed.group != self.editors.id && self.groups_in_grid_order().contains(&closed.group) {
-                if contains(closed.group) { continue }
                 self.focus_group(closed.group, window, cx);
             }
-            let identical = closed.scheme == "file" && closed.secondary.as_ref() == Some(&closed.path);
-            if let Some(index) = self.editors.find(&closed.scheme, &closed.path) {
-                let model = self.editors.editors[index].model.clone();
-                self.editors.open_shared_model(model);
-                window.focus(&self.editor_focus, cx);
-            } else if identical {
-                self.open_text_file(&closed.scheme, closed.path.clone(), true, window, cx);
-            } else {
-                self.open_disk_resource(&closed.scheme, closed.path.clone(), true, window, cx);
-            }
-            let Some(from) = self.editors.active_index().filter(|&i| self.editors.editors[i].document().is_on_disk(&closed.scheme, &closed.path)) else { return };
+            self.open_disk_resource(&closed.scheme, closed.path.clone(), true, window, cx);
             if let Some(secondary) = &closed.secondary {
-                if identical {
-                    // sideBySideEditor.ts `loadViewState` restores each pane independently.
-                    let views = closed.paired_views.filter(|_| self.editors.disposed.setting_enabled("workbench.editor.restoreViewState", &closed.path));
-                    let editor = &mut self.editors.editors[from];
-                    let state = match views {
-                        Some(views) => {
-                            editor.restore_view_state(&views.primary, self.editors.viewport);
-                            views.secondary
-                        }
-                        None => serde_json::Value::Null,
-                    };
-                    let (entry, model) = (editor.model_id, editor.model.clone());
-                    self.editors.attach_secondary_editor(entry, model, &state, true);
-                } else {
-                    self.show_side_by_side(secondary, window, cx);
-                    let entry = self.editors.active_tab().expect("just reopened").model_id;
-                    self.editors.plain_side_by_sides.insert(entry);
-                }
+                self.show_side_by_side(secondary, window, cx);
+                let entry = self.editors.active_tab().expect("just reopened").model_id;
+                self.editors.plain_side_by_sides.insert(entry);
             }
-            self.editors.move_editor(from, closed.index);
-            self.editors_changed(cx);
+            if let Some(from) = self.editors.find(&closed.scheme, &closed.path) {
+                self.editors.move_editor(from, closed.index);
+                self.editors_changed(cx);
+            }
             return;
         }
     }

@@ -176,8 +176,7 @@
 			"destinationNotWritable": "Tujuan tidak dapat ditulisi.",
 			"destinationUnavailable": "Tidak dapat menyimpan '{0}' dengan aman saat menutup. Tujuan sedang terbuka, baca-saja, atau telah berubah. Coba Simpan Sebagai atau pilih tujuan lain.",
 			"draftSaving": "Draf ini sedang disimpan.",
-			"saveAsFailed": "Tidak dapat menyimpan '{0}'. {1} Gunakan Simpan Sebagai untuk mencoba lagi.",
-			"sourceActionStopped": "Simpan Sebagai dihentikan karena tindakan sumber tidak dapat diterapkan dengan aman."
+			"sourceActionStopped": "Simpan Sebagai dihentikan karena tindakan sumber tidak dapat diterapkan dengan aman ke draf ini."
 		},
 		"vs/base/browser/ui/button/button": {
 			"button dropdown more actions": "Tindakan Lainnya..."

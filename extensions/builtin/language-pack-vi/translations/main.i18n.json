@@ -176,8 +176,7 @@
 			"destinationNotWritable": "Không thể ghi vào đích.",
 			"destinationUnavailable": "Không thể lưu '{0}' một cách an toàn khi đang đóng. Đích đang mở, chỉ đọc hoặc đã thay đổi. Hãy thử Lưu dưới dạng hoặc chọn một đích khác.",
 			"draftSaving": "Bản nháp này đang được lưu.",
-			"saveAsFailed": "Không thể lưu '{0}'. {1} Hãy dùng Lưu dưới dạng để thử lại.",
-			"sourceActionStopped": "Đã dừng Lưu dưới dạng vì không thể áp dụng hành động nguồn một cách an toàn."
+			"sourceActionStopped": "Lưu dưới dạng đã dừng vì không thể áp dụng một hành động nguồn cho bản nháp này một cách an toàn."
 		},
 		"vs/base/browser/ui/button/button": {
 			"button dropdown more actions": "Hành động khác..."

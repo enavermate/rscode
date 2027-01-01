@@ -162,12 +162,12 @@ impl Workbench {
 
     /// A working copy the backup tracker auto saves on shutdown: not untitled, and its auto save mode is on.
     pub(super) fn auto_saved_on_shutdown(&self, model: &OpenEditor) -> bool {
-        self.can_auto_save(model) && !matches!(self.auto_save_mode(Some(model), None), AutoSaveMode::Off(_))
+        !self.untitled_working_copy(model) && !matches!(self.auto_save_mode(Some(model), None), AutoSaveMode::Off(_))
     }
 
     /// fileEditorInput.ts `isSaving`: a dirty file with a short auto save delay shows as clean, the save is due.
     pub(super) fn editor_is_saving(&self, model: &OpenEditor) -> bool {
-        !self.untitled_working_copy(model) && model.is_dirty() && !self.text_files.has_save_as_conflict(model) && self.auto_save_configuration(Some(model)).short_delay
+        !self.untitled_working_copy(model) && model.is_dirty() && self.auto_save_configuration(Some(model)).short_delay
     }
 
     /// `WorkingCopyCapabilities.Untitled`: never auto saved. A search editor is untitled until it has a file.
@@ -177,14 +177,6 @@ impl Workbench {
             SEARCH_EDITOR_SCHEME => self.search_editors.get(&model.document().path).is_none_or(|editor| editor.backing_file.is_none()),
             _ => false,
         }
-    }
-
-    /// editorAutoSave.ts: remove suspended copies from the timers and marker retries. A new
-    /// independent edit can schedule after ordinary cancellation. A replaced
-    /// destination stays suspended until its save conflict has been resolved.
-    fn can_auto_save(&self, model: &OpenEditor) -> bool {
-        let document = model.document();
-        !self.untitled_working_copy(model) && !self.save_as_pending(&document.scheme, &document.path) && !self.text_files.has_save_as_conflict(model)
     }
 
     /// Runs from every frame, as every model change and editor switch renders: content changes of dirty models
@@ -213,7 +205,7 @@ impl Workbench {
         let dirty: Vec<(Key, u32)> = self
             .editors
             .all_editors()
-            .filter(|model| model.is_dirty() && self.can_auto_save(model))
+            .filter(|model| model.is_dirty() && !self.untitled_working_copy(model))
             .map(|model| ((model.document().scheme.clone(), model.document().path.clone()), model.text_model().version_id))
             .collect();
         self.auto_save.scheduled.retain(|key, _| dirty.iter().any(|(dirty, _)| dirty == key));
@@ -248,7 +240,7 @@ impl Workbench {
 
     /// Saves the model if it is dirty and its mode allows `reason`; a save held back by errors waits for them to go.
     fn auto_save_model(&mut self, key: Key, reason: SaveReason, cx: &mut Context<Self>) {
-        let Some(model) = self.editors.model(&key.0, &key.1).filter(|model| model.is_dirty() && self.can_auto_save(model)) else { return };
+        let Some(model) = self.editors.model(&key.0, &key.1).filter(|model| model.is_dirty()) else { return };
         // textFileEditorModel.ts `doSave` ignores a save request of a read-only model.
         if self.readonly(&key.0, &key.1).is_some() {
             return;
@@ -264,7 +256,7 @@ impl Workbench {
     fn maybe_trigger_auto_save(&mut self, reason: SaveReason, editor: Option<Key>, cx: &mut Context<Self>) {
         let Some(key) = editor else { return self.save_all_dirty_auto_saveables(reason, cx) };
         let Some(model) = self.editors.model(&key.0, &key.1) else { return };
-        if !model.is_dirty() || self.readonly(&key.0, &key.1).is_some() || !self.can_auto_save(model) {
+        if !model.is_dirty() || self.readonly(&key.0, &key.1).is_some() || self.untitled_working_copy(model) {
             return;
         }
         let saves = match self.auto_save_mode(Some(model), Some(reason)) {
@@ -287,7 +279,7 @@ impl Workbench {
         let mut dirty: Vec<Key> = self
             .editors
             .all_editors()
-            .filter(|model| model.is_dirty() && self.can_auto_save(model))
+            .filter(|model| model.is_dirty() && !self.untitled_working_copy(model))
             .map(|model| (model.document().scheme.clone(), model.document().path.clone()))
             .collect();
         // A file open in two groups is one model: save it once.
@@ -321,7 +313,7 @@ impl Workbench {
                 continue;
             }
             self.auto_save.waiting.remove(&key);
-            if model.is_dirty() && self.can_auto_save(model) && !matches!(self.auto_save_mode(Some(model), Some(reason)), AutoSaveMode::Off(_)) {
+            if model.is_dirty() && !matches!(self.auto_save_mode(Some(model), Some(reason)), AutoSaveMode::Off(_)) {
                 drop(self.save_model(key.0, key.1, reason, cx));
             }
         }

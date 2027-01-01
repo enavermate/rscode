@@ -1125,15 +1125,7 @@ pub struct ClosedEditor {
     pub path: PathBuf,
     pub index: usize,
     pub secondary: Option<PathBuf>,
-    pub(crate) paired_views: Option<Box<SideBySideViewState>>,
 }
-
-/// sideBySideEditor.ts `computeEditorViewState`: two views can share one resource.
-pub(crate) struct SideBySideViewState {
-    pub primary: serde_json::Value,
-    pub secondary: serde_json::Value,
-}
-
 /// The editor part's groups. The active group's editors and state are the fields below; the other groups wait
 /// in `other_groups`. Text models are shared by the editors of their resource in every group, so `models`,
 /// `diffs`, the disposed models and the view states are the part's.
@@ -1523,12 +1515,6 @@ impl EditorGroup {
         self.insert(editor, preview);
     }
 
-    /// A separate pinned input can share the model of an existing tab in the same group.
-    pub(crate) fn open_shared_model(&mut self, model: SharedModel) {
-        self.next_model_id += 1;
-        self.insert(OpenEditor::of_model(model, false, self.next_model_id), false);
-    }
-
     /// Shows `document` in the editor at `index`, in place of the model it showed, and activates it.
     pub fn replace(&mut self, index: usize, document: TextDocument) {
         let mut editor = self.create_model(document, false);
@@ -1619,12 +1605,8 @@ impl EditorGroup {
 
     /// A model whose editor went: its file's view state is kept; a model something else references stays, else it
     /// is disposed.
-    fn keep_or_dispose(&mut self, mut model: OpenEditor) {
-        self.save_view_state(&mut model);
-        self.release_editor_model(model);
-    }
-
-    fn release_editor_model(&mut self, model: OpenEditor) {
+    fn keep_or_dispose(&mut self, model: OpenEditor) {
+        self.save_view_state(&model);
         // A diff's side editors hold the model too, but the model stays in `models` for `model` to find.
         let side_editors = self.diffs.values().flat_map(|diff| [&diff.original_editor, &diff.modified_editor]).flatten().chain(self.multi_diffs.values().flat_map(MultiDiffInput::editors)).chain(self.merges.values().flat_map(|merge| &merge.input_editors).flatten()).chain(self.peek_editors.iter().map(|peek| &peek.editor));
         let diff_editors = side_editors.filter(|editor| Rc::ptr_eq(&editor.model, &model.model)).count();
@@ -1701,13 +1683,6 @@ impl EditorGroup {
     /// The secondary side's group of the active side by side editor.
     pub fn side_group(&self) -> Option<u32> {
         self.side_by_sides.get(&self.active_tab()?.model_id).copied()
-    }
-
-    /// The other view of a plain side by side input with identical sides.
-    pub(crate) fn identical_secondary(&self, tab: &OpenEditor) -> Option<&OpenEditor> {
-        if !self.plain_side_by_sides.contains(&tab.model_id) { return None }
-        let secondary = self.group_active_tab(*self.side_by_sides.get(&tab.model_id)?)?;
-        Rc::ptr_eq(&tab.model, &secondary.model).then_some(secondary)
     }
 
     /// The group whose side by side editor shows the secondary group `side`.
@@ -1843,18 +1818,12 @@ impl EditorGroup {
         let (editors, active) = self.group_tabs(side);
         let secondary = &editors[active.expect("a secondary side shows its editor")];
         let (model, view_state) = (secondary.model.clone(), secondary.view_state(self.viewport));
-        self.attach_secondary_editor(copy, model, &view_state, self.plain_side_by_sides.contains(&source));
-    }
-
-    /// Attach an independent secondary view to a new side by side input, outside the group grid.
-    pub(crate) fn attach_secondary_editor(&mut self, entry: u32, model: SharedModel, view_state: &serde_json::Value, plain: bool) {
-        if self.side_by_sides.contains_key(&entry) { return }
         self.next_model_id += 1;
         let mut secondary = OpenEditor::of_model(model, false, self.next_model_id);
-        secondary.restore_view_state(view_state, self.viewport);
-        let side = self.add_side_group(entry);
-        if plain {
-            self.plain_side_by_sides.insert(entry);
+        secondary.restore_view_state(&view_state, self.viewport);
+        let side = self.add_side_group(copy);
+        if self.plain_side_by_sides.contains(&source) {
+            self.plain_side_by_sides.insert(copy);
         }
         let group = self.other_groups.iter_mut().find(|group| group.id == side).expect("just added");
         group.recent.push(secondary.model_id);
@@ -2007,16 +1976,12 @@ impl EditorGroup {
     /// textModelResolverService.ts `destroyReferencedObject`: a diff, multi diff or merge editor's side, a peek widget's
     /// editor or an unexpired host reference holds a model, and a dirty one waits for `canDispose`.
     fn is_referenced(&self, model: &OpenEditor, now: Instant) -> bool {
-        model.is_dirty() || self.has_model_reference(model, now)
-    }
-
-    pub(crate) fn has_model_reference(&self, model: &OpenEditor, now: Instant) -> bool {
         let shows = |side: &crate::diff_editor::Side| model.document().is(&side.scheme, &side.path);
         let shown_in_diff = self.diffs.values().any(|diff| shows(&diff.original) || shows(&diff.modified))
             || self.multi_diffs.values().any(|input| input.shows(model))
             || self.merges.values().any(|merge| [&merge.base, &merge.input1.side, &merge.input2.side, &merge.result].into_iter().any(shows))
             || self.peek_editors.iter().any(|peek| Rc::ptr_eq(&peek.editor.model, &model.model));
-        shown_in_diff || model.text_model().host_reference.is_some_and(|opened| now.duration_since(opened) < HOST_REFERENCE_AGE)
+        model.is_dirty() || shown_in_diff || model.text_model().host_reference.is_some_and(|opened| now.duration_since(opened) < HOST_REFERENCE_AGE)
     }
 
     /// Forgets the diff, multi diff, merge or side by side editor whose entry was `model_id`.
@@ -2169,11 +2134,8 @@ impl EditorGroup {
     }
 
     /// `updateEditorViewState` of a file editor (`tracksEditorViewState`: `FileEditorInput` only).
-    pub fn save_view_state(&mut self, editor: &mut OpenEditor) {
+    pub fn save_view_state(&mut self, editor: &OpenEditor) {
         if on_disk(&editor.document().scheme) {
-            // A revert or undo in a different view may have removed lines under these cursors
-            // since the last frame. Save only positions from the current model version.
-            editor.sync_with_model();
             self.view_states.save(&editor.document().uri_string(), editor.view_state(self.viewport));
         }
     }
@@ -2254,31 +2216,12 @@ impl EditorGroup {
         self.pin(to);
     }
 
-    /// Both panes share the primary's model, so release it once and keep the two views
-    /// together in history, separate from a plain file tab's view state.
-    fn take_paired_views(&mut self, primary: &mut OpenEditor) -> Option<Box<SideBySideViewState>> {
-        self.identical_secondary(primary)?;
-        if primary.document().scheme != "file" { return None }
-        let side = self.side_by_sides[&primary.model_id];
-        let group = self.other_groups.iter_mut().find(|group| group.id == side)?;
-        let index = group.active_index()?;
-        let mut secondary = group.editors.remove(index);
-        primary.sync_with_model();
-        secondary.sync_with_model();
-        Some(Box::new(SideBySideViewState {
-            primary: primary.view_state(self.viewport),
-            secondary: secondary.view_state(group.viewport),
-        }))
-    }
-
     pub fn close(&mut self, index: usize) {
-        let mut closed = self.editors.remove(index);
-        let mut paired = false;
+        let closed = self.editors.remove(index);
         if on_disk(&closed.document().scheme) && !self.diffs.contains_key(&closed.model_id) {
-            let secondary = self.side_by_sides.get(&closed.model_id).and_then(|side| self.group_active_tab(*side)).map(|editor| editor.document().path.clone());
-            let paired_views = self.take_paired_views(&mut closed);
-            paired = paired_views.is_some();
-            self.closed.push(ClosedEditor { group: self.id, scheme: closed.document().scheme.clone(), path: closed.document().path.clone(), index, secondary, paired_views });
+            let side = self.side_by_sides.get(&closed.model_id).map(|side| self.group_tabs(*side));
+            let secondary = side.and_then(|(editors, active)| Some(editors[active?].document().path.clone()));
+            self.closed.push(ClosedEditor { group: self.id, scheme: closed.document().scheme.clone(), path: closed.document().path.clone(), index, secondary });
         }
         self.remove_input(&closed.model_id);
         let shown = self.recent.first().copied();
@@ -2292,11 +2235,7 @@ impl EditorGroup {
             self.recent.insert(0, neighbor);
         }
         self.shown_model_changed(shown);
-        if paired {
-            self.release_editor_model(closed);
-        } else {
-            self.keep_or_dispose(closed);
-        }
+        self.keep_or_dispose(closed);
         self.closed_last_editor = self.editors.is_empty();
     }
 }
@@ -2384,26 +2323,6 @@ mod tests {
         let recent = group.recent.clone();
         group.activate(1);
         assert_eq!((group.active_index(), &group.recent), (Some(0), &recent));
-    }
-
-    #[test]
-    fn closing_a_shared_file_view_after_undo_records_a_cursor_on_the_remaining_line() {
-        let document = TextDocument::from_text("file", Path::new("/w/a.txt"), "saved", "utf8".into(), None, &Languages::new(&[]), &crate::default_settings().lock().unwrap());
-        let uri = document.uri_string();
-        let mut group = EditorGroup::default();
-        group.open(document, false);
-        let saved = group.editors[0].alternative_version_id();
-        group.editors[0].move_to(Position::new(0, 5), false);
-        group.editors[0].type_text("\nsecond").unwrap();
-        group.open_shared_model(group.editors[0].model.clone());
-        group.editors[1].move_to(Position::new(1, 2), false);
-        group.editors[0].undo().unwrap();
-        assert_eq!(group.editors[0].alternative_version_id(), saved);
-        assert!(group.editors[1].needs_model_sync());
-        group.close(1);
-        let state = group.view_states.load(&uri).unwrap();
-        assert_eq!(state["cursorState"][0]["position"]["lineNumber"], 1);
-        assert_eq!(state["cursorState"][0]["selectionStart"]["lineNumber"], 1);
     }
 
     #[test]

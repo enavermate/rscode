@@ -16,7 +16,6 @@ use serde_json::{Value, json};
 use super::Workbench;
 use super::action_widget::Anchor;
 use super::editor_message::MessagePart;
-use super::text_files::SaveGuard;
 use crate::action_list::{Item, ItemKind};
 use crate::commands::Outcome;
 use crate::editor::{OpenEditor, Position, Selection, char_column, expand_tabs, utf16_column};
@@ -469,7 +468,7 @@ impl Workbench {
         self.apply_code_action_in_save(item, set, (retrigger, preview), window, None, cx)
     }
 
-    fn apply_code_action_in_save(&mut self, item: CodeActionItem, set: Rc<CodeActionSet>, (retrigger, preview): (bool, bool), window: AnyWindowHandle, guard: Option<SaveGuard>, cx: &mut Context<Self>) -> Task<()> {
+    fn apply_code_action_in_save(&mut self, item: CodeActionItem, set: Rc<CodeActionSet>, (retrigger, preview): (bool, bool), window: AnyWindowHandle, close: Option<Rc<super::actions::CloseOrigin>>, cx: &mut Context<Self>) -> Task<()> {
         let supports_resolve = self.language_features.registration(item.handle).is_some_and(|registration| registration.supports_resolve);
         let resolve = match supports_resolve && item.action["edit"].is_null() && item.action["cacheId"].is_array() {
             true => Some(self.resolve_code_action(&item)),
@@ -482,38 +481,40 @@ impl Workbench {
             {
                 merge_resolved_code_action(&mut action, resolved);
             }
-            // A draft being closed must never run a command. Ordinary Save As uses
-            // the same ordered workspace edits and undo group as other code actions.
-            let edit = action.get_mut("edit").map(Value::take).unwrap_or_default();
-            let allowed = guard.as_ref().is_none_or(|guard| {
-                (edit.is_null() || edit["edits"].is_array()) && (action["command"].is_null() || matches!(guard, SaveGuard::SaveAs(_)))
-            });
-            let applied = if !allowed {
-                false
-            } else if edit["edits"].as_array().is_some_and(|edits| !edits.is_empty()) {
-                apply_code_action_edit(&workbench, edit, action["title"].as_str().unwrap_or_default(), preview, window, guard.as_ref(), cx).await
+            let applied = if let Some(guard) = &close {
+                workbench.update(cx, |w, cx| {
+                    if !guard.is_current(w) { return false }
+                    let edit = &action["edit"];
+                    // Only edits of the closing draft may run on this path, after resolution.
+                    let allowed = action["command"].is_null() && (edit.is_null() || edit["edits"].as_array().is_some_and(|edits| {
+                        edits.iter().all(|edit| edit["textEdit"].is_object() && edit["metadata"]["needsConfirmation"] != true && edit["textEdit"]["insertAsSnippet"] != true
+                            && super::host_requests::uri_parts(&edit["resource"]).is_ok_and(|(scheme, path)| scheme == "untitled" && path == guard.path))
+                    }));
+                    if allowed && (edit.is_null() || w.apply_workspace_text_edits(&edit["edits"], &Value::Null, files::operations::new_undo_group(), action["title"].as_str(), cx).is_ok()) {
+                        guard.changed(w);
+                        true
+                    } else {
+                        guard.rejected.set(true);
+                        w.notify_error(crate::nls::localize_args("rscode/workbench/textFiles#sourceActionStopped", "Save As stopped because a source action could not be applied to this draft safely.", &[]));
+                        false
+                    }
+                }).unwrap_or(false)
             } else {
-                true
+                match action["edit"]["edits"].as_array().is_some_and(|edits| !edits.is_empty()) {
+                    true => apply_code_action_edit(&workbench, action["edit"].clone(), action["title"].as_str().unwrap_or_default(), preview, window, cx).await,
+                    false => true,
+                }
             };
-            if !applied && let Some(guard) = &guard {
-                let _ = workbench.update(cx, |w, _| {
-                    if !guard.is_current(w) { return }
-                    guard.reject();
-                    w.notify_error(crate::nls::localize_args("rscode/workbench/textFiles#sourceActionStopped", "Save As stopped because a source action could not be applied safely.", &[]));
-                });
-            }
             let command = window.update(cx, |_, window, cx| {
                 workbench.update(cx, |workbench, cx| {
-                    let command = action["command"]["id"].as_str()?;
-                    if !applied || guard.as_ref().is_some_and(|guard| !guard.is_current(workbench)) {
+                    if !applied || close.is_some() {
                         return None;
                     }
+                    let command = action["command"]["id"].as_str()?;
                     let args = action["command"]["arguments"].as_array().cloned().unwrap_or_default();
                     Some(workbench.execute_command(command, args, window, cx))
                 })
             });
-            // Do not advance the guard after awaiting a command. The next action or the
-            // save continuation must detect intervening edits to either working copy.
             let result = match command {
                 Ok(Ok(Some(Outcome::Ready(result)))) => result,
                 Ok(Ok(Some(Outcome::Pending(pending)))) => pending.await.unwrap_or(Ok(Value::Null)),
@@ -1158,16 +1159,11 @@ fn documentation_from_provider(documentation: &Value, actions: &[Value], only: O
 
 /// bulkEditService.ts `apply` for a code action's edit: the Refactor Preview first with `preview` or an edit that
 /// needs confirmation; whether any edit applied (`isApplied`). The undo element is the action's title.
-async fn apply_code_action_edit(workbench: &gpui::WeakEntity<Workbench>, edit: Value, title: &str, preview: bool, window: AnyWindowHandle, guard: Option<&SaveGuard>, cx: &mut gpui::AsyncApp) -> bool {
+async fn apply_code_action_edit(workbench: &gpui::WeakEntity<Workbench>, edit: Value, title: &str, preview: bool, window: AnyWindowHandle, cx: &mut gpui::AsyncApp) -> bool {
     let needs_confirmation = edit["edits"].as_array().into_iter().flatten().any(|edit| edit["metadata"]["needsConfirmation"] == true);
     let edit = match preview || needs_confirmation {
         false => edit,
-        true => match window.update(cx, |_, window, cx| workbench.update(cx, |w, cx| {
-            if guard.is_some_and(|guard| !guard.allows_interactive_edits() || !guard.is_current(w)) {
-                return Outcome::done();
-            }
-            w.preview_workspace_edit(&edit, window, cx)
-        })) {
+        true => match window.update(cx, |_, window, cx| workbench.update(cx, |workbench, cx| workbench.preview_workspace_edit(&edit, window, cx))) {
             Ok(Ok(Outcome::Ready(Ok(checked)))) => checked,
             Ok(Ok(Outcome::Pending(receiver))) => match receiver.await {
                 Ok(Ok(checked)) => checked,
@@ -1179,7 +1175,7 @@ async fn apply_code_action_edit(workbench: &gpui::WeakEntity<Workbench>, edit: V
     if edit["edits"].as_array().is_none_or(Vec::is_empty) {
         return false;
     }
-    match super::rename::apply_workspace_edit(workbench, cx, &edit, Some(title), guard.map(|guard| (guard, window))).await {
+    match super::rename::apply_workspace_edit(workbench, cx, &edit, Some(title)).await {
         Ok(()) => true,
         Err(error) => {
             eprintln!("code action: {error}");

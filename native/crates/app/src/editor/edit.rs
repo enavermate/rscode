@@ -921,19 +921,6 @@ impl OpenEditor {
         self.text_model().history.alternative_version_id
     }
 
-    pub(crate) fn saved_alternative_version_id(&self) -> u32 {
-        self.text_model().history.saved_alternative_version_id
-    }
-
-    /// textModel.ts `_overwriteAlternativeVersionId` and textFileEditorModel.ts `updateSavedVersionId`:
-    /// a restored undo stack refers to its original versions. Keep the model revision increasing
-    /// for the host, other views and the next edit.
-    pub(crate) fn restore_alternative_version_ids(&mut self, current: u32, saved: u32) {
-        let mut model = self.text_model_mut();
-        model.history.alternative_version_id = current;
-        model.history.saved_alternative_version_id = saved;
-    }
-
     pub fn mark_saved_at(&mut self, alternative_version_id: u32) {
         self.text_model_mut().history.saved_alternative_version_id = alternative_version_id;
     }

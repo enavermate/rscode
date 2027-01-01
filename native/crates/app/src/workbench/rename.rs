@@ -1,22 +1,14 @@
 //! rename.ts and renameWidget.ts: F2 asks the providers where the symbol at the cursor is (`prepareRename`), shows the
 //! rename input over it, and applies the providers' workspace edit for the typed name.
 
-use std::borrow::Cow;
-use std::collections::HashSet;
-use std::path::{Path, PathBuf};
-use std::time::Duration;
-
 use exthost::main_thread_bulk_edits::{EditKind, file_edit, kind};
-use files::operations::{ExclusiveCreate, FileOperation};
 use futures::channel::oneshot;
-use futures::future::{Either, select};
-use gpui::{AnyElement, AnyWindowHandle, AsyncApp, BoxShadow, Context, FocusHandle, Task, WeakEntity, Window, deferred, div, point, prelude::*, px};
+use gpui::{AnyElement, AsyncApp, BoxShadow, Context, FocusHandle, Task, WeakEntity, Window, deferred, div, point, prelude::*, px};
 use serde_json::{Value, json};
 
 use super::Workbench;
 use super::editor_message::{MessagePart, horizontal_in_page};
 use super::input_box_view::{InputId, InputLook, InputView};
-use super::text_files::{SaveActionModels, SaveGuard};
 use crate::commands::{Outcome, error_value};
 use crate::editor::{OpenEditor, Position, VerticalReveal, char_column, utf16_column};
 use crate::host_sync::FileJob;
@@ -335,7 +327,7 @@ impl Workbench {
                 },
                 Some(Outcome::Ready(Err(_))) => return,
             };
-            if let Err(error) = apply_workspace_edit(&workbench, cx, &edit, Some(&label), None).await {
+            if let Err(error) = apply_workspace_edit(&workbench, cx, &edit, Some(&label)).await {
                 eprintln!("rename: {error}");
                 let _ = workbench.update(cx, |workbench, _| workbench.notify_error(crate::nls::localize_key(Some("vs/editor/contrib/rename/browser/rename#rename.failedApply"), "Rename failed to apply edits")));
             }
@@ -488,342 +480,25 @@ impl Workbench {
 }
 
 /// `BulkEdit.perform` for an edit the workbench holds: consecutive edits of one kind run together in the workspace
-/// edit's order, all in one undo group. Guarded creates run individually so a
-/// later failure cannot discard the inverse of an earlier successful create.
+/// edit's order, all in one undo group; the file edits run on the host thread with the extension host's participants.
 /// The text edits' undo element is `label`, "Workspace Edit" without one.
-pub(super) async fn apply_workspace_edit(workbench: &WeakEntity<Workbench>, cx: &mut AsyncApp, dto: &Value, label: Option<&str>, save: Option<(&SaveGuard, AnyWindowHandle)>) -> Result<(), String> {
+pub(super) async fn apply_workspace_edit(workbench: &WeakEntity<Workbench>, cx: &mut AsyncApp, dto: &Value, label: Option<&str>) -> Result<(), String> {
     let undo_group = files::operations::new_undo_group();
-    let guard = save.map(|(guard, _)| guard);
-    let (batch, creates) = match guard {
-        Some(guard) => prepare_save_edits(&dto["edits"], guard.destination())?,
-        None => (Cow::Borrowed(&dto["edits"]), Vec::new()),
-    };
-    let edits = batch.as_array().map(Vec::as_slice).unwrap_or_default();
+    let edits = dto["edits"].as_array().map(Vec::as_slice).unwrap_or_default();
     let message = |error: Value| error["message"].as_str().unwrap_or_default().to_owned();
-    let mut models = SaveActionModels::default();
-    if let Some(guard) = guard {
-        let text = edited_files(guard, edits)?;
-        if !text.is_empty() {
-            models = workbench.update(cx, |w, _| SaveActionModels::capture(w, &text)).map_err(|error| error.to_string())?;
-        }
-        let paths = creates.iter().map(ExclusiveCreate::path).collect::<Vec<_>>();
-        if !guard.check_side_files(text, paths, cx).await {
-            return Err("Canceled".to_owned());
-        }
-        // Check all live models after disk preflight, before the first change.
-        let allowed = workbench.update(cx, |w, _| {
-            guard.is_current(w) && models.is_current(w) && creates.iter().all(|create| guard.allows_create(w, &create.path()))
-                && edits.iter().all(|edit| allowed_in_save(guard, w, edit))
-        }).map_err(|error| error.to_string())?;
-        if !allowed { return Err("Canceled".to_owned()) }
-    }
-    let mut creates = creates.into_iter();
-    let mut after_create = false;
     for group in edits.chunk_by(|a, b| kind(a) == kind(b)) {
-        if let Some((guard, window)) = save {
-            if kind(&group[0]) == EditKind::File {
-                let mut participant = CreateParticipant { workbench, window, guard, models: &mut models, pending: creates.as_slice(), undo_group, label };
-                participant.run(group, cx).await?;
-                for (index, edit) in group.iter().enumerate() {
-                    let create = creates.next().expect("preflight prepared every file edit");
-                    if index > 0 && !guard.check_side_files(HashSet::new(), vec![create.path()], cx).await {
-                        return Err("Canceled".to_owned());
-                    }
-                    create_in_save(workbench, cx, guard, &models, create, &edit["newResource"]["path"], undo_group).await?;
-                }
-                after_create = true;
-                continue;
+        match kind(&group[0]) {
+            EditKind::Text => workbench.update(cx, |workbench, cx| workbench.apply_workspace_text_edits(&json!(group), &Value::Null, undo_group, label, cx)).map_err(|error| error.to_string())?.map(drop).map_err(message)?,
+            EditKind::Cell => workbench.update(cx, |workbench, cx| workbench.apply_workspace_cell_edits(group, undo_group, cx)).map_err(|error| error.to_string())?.map(drop).map_err(message)?,
+            EditKind::File => {
+                let file_edits = group.iter().map(file_edit).collect::<files::Result<Vec<_>>>().map_err(|error| error.message)?;
+                let receiver = workbench.update(cx, |workbench, _| workbench.host.run_files(FileJob::Apply(file_edits, Some(undo_group)))).map_err(|error| error.to_string())?;
+                let undo = receiver.await.map_err(|_| "Canceled".to_owned())?.map_err(|error| error.message)?;
+                workbench.update(cx, |workbench, _| workbench.push_file_undo(undo)).map_err(|error| error.to_string())?;
             }
-            let paths = edited_files(guard, group)?;
-            // A side file may now be a link to one of the protected models.
-            if after_create && !guard.check_side_files(paths.clone(), Vec::new(), cx).await {
-                return Err("Canceled".to_owned());
-            }
-            if !paths.is_empty() && kind(&group[0]) == EditKind::Text {
-                load_save_text(workbench, cx, guard, &mut models, paths).await?;
-            }
-        }
-        let job = workbench.update(cx, |w, cx| {
-            if let Some(guard) = guard && (!guard.is_current(w) || !models.is_current(w) || !group.iter().all(|edit| allowed_in_save(guard, w, edit))) {
-                return Err("Canceled".to_owned());
-            }
-            match kind(&group[0]) {
-                EditKind::Text => {
-                    let subset;
-                    let text = if group.len() == edits.len() {
-                        batch.as_ref()
-                    } else {
-                        subset = json!(group);
-                        &subset
-                    };
-                    w.apply_workspace_text_edits(text, &Value::Null, undo_group, label, cx).map_err(message)?;
-                    if let Some(guard) = guard {
-                        guard.changed(w);
-                        models.changed(w);
-                    }
-                }
-                EditKind::Cell => {
-                    w.apply_workspace_cell_edits(group, undo_group, cx).map_err(message)?;
-                }
-                EditKind::File => {
-                    let files = group.iter().map(file_edit).collect::<files::Result<Vec<_>>>().map_err(|error| error.message)?;
-                    return Ok(Some(w.host.run_files(FileJob::Apply(files, Some(undo_group)))));
-                }
-            }
-            Ok(None)
-        }).map_err(|error| error.to_string())??;
-        if let Some(receiver) = job {
-            let undo = receiver.await.map_err(|_| "Canceled".to_owned())?.map_err(|error| error.message)?;
-            workbench.update(cx, |w, _| w.push_file_undo(undo)).map_err(|error| error.to_string())?;
         }
     }
     Ok(())
-}
-
-/// Validate the whole action before applying its first edit. Keep the host
-/// batch borrowed unless a UNC host needs the destination model's casing.
-fn prepare_save_edits<'a>(edits: &'a Value, target: Option<&Path>) -> Result<(Cow<'a, Value>, Vec<ExclusiveCreate>), String> {
-    let mut batch = Cow::Borrowed(edits);
-    let mut creates = Vec::new();
-    for (index, edit) in edits.as_array().into_iter().flatten().enumerate() {
-        let (uri, destination) = if kind(edit) == EditKind::File {
-            let file = file_edit(edit).map_err(|error| error.message)?;
-            let Some(create) = ExclusiveCreate::from_edit(file) else { return Err("Canceled".to_owned()) };
-            creates.push(create);
-            (&edit["newResource"], None)
-        } else {
-            let uri = &edit["resource"];
-            // Only a closing draft tracks an untitled model across waits.
-            if target.is_none() && uri["scheme"] == "untitled" { continue }
-            (uri, target)
-        };
-        if let Some(host) = save_edit_authority(uri, destination)? {
-            batch.to_mut()[index]["resource"]["authority"] = host.into();
-        }
-    }
-    Ok((batch, creates))
-}
-
-/// Only the selected Windows UNC file may have an authority. URI.toString
-/// folds the host, so return its original spelling for the staged model lookup.
-fn save_edit_authority(uri: &Value, target: Option<&Path>) -> Result<Option<String>, String> {
-    use std::path::{Component, Prefix};
-    if uri["scheme"] != "file" || ["query", "fragment"].iter().any(|key| uri[*key].as_str().is_some_and(|value| !value.is_empty())) {
-        return Err("Canceled".to_owned());
-    }
-    let host = uri["authority"].as_str().unwrap_or_default();
-    let path = uri["path"].as_str().unwrap_or_default();
-    if host.is_empty() {
-        // A raw UNC path in the path component is not a local file URI.
-        if cfg!(windows) && path.starts_with(['/', '\\']) && path[1..].starts_with(['/', '\\']) { return Err("Canceled".to_owned()) }
-        return Ok(None);
-    }
-    let Some(target) = target.filter(|target| {
-        matches!(target.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::UNC(..)))
-    }) else {
-        return Err("Canceled".to_owned());
-    };
-    let selected = crate::uri::Uri::file(&target.to_string_lossy());
-    if path != selected.path || host.to_lowercase() != selected.authority.to_lowercase() || !files::unc::is_unc_access_allowed(target) {
-        return Err("Canceled".to_owned());
-    }
-    Ok((host != selected.authority).then_some(selected.authority))
-}
-
-/// Keep the same resource identity as bulk_text_edits after preflight.
-fn edited_files(guard: &SaveGuard, edits: &[Value]) -> Result<HashSet<PathBuf>, String> {
-    let mut paths = HashSet::new();
-    for edit in edits.iter().filter(|edit| kind(edit) != EditKind::File) {
-        let (scheme, path) = super::host_requests::uri_parts(&edit["resource"]).map_err(|_| "Canceled".to_owned())?;
-        if scheme == "file" && guard.destination() != Some(path.as_path()) { paths.insert(path); }
-    }
-    Ok(paths)
-}
-
-/// Bulk text edits otherwise resolve missing models synchronously. Read a side
-/// file only at its turn in the action, which can be after a create of that file.
-async fn load_save_text(workbench: &WeakEntity<Workbench>, cx: &mut AsyncApp, guard: &SaveGuard, models: &mut SaveActionModels, paths: HashSet<PathBuf>) -> Result<(), String> {
-    let missing = models.missing(&paths);
-    if missing.is_empty() { return Ok(()) }
-    let reads = cx.background_executor().spawn(async move {
-        missing.into_iter().map(|path| {
-            let read = super::text_files::read_with_stat(&path);
-            (path, read)
-        }).collect::<Vec<_>>()
-    }).await;
-    if !guard.check_side_files(paths, Vec::new(), cx).await { return Err("Canceled".to_owned()) }
-    workbench.update(cx, |w, cx| {
-        if !guard.is_current(w) || !models.is_current(w) || reads.iter().any(|(path, _)| !guard.allows_text_edit(w, "file", path)) {
-            return Err("Canceled".to_owned());
-        }
-        for (path, read) in reads {
-            w.open_read_model("file", &path, read, cx).map_err(|error| error["message"].as_str().unwrap_or_default().to_owned())?;
-        }
-        models.changed(w);
-        Ok(())
-    }).map_err(|error| error.to_string())?
-}
-
-/// mainThreadFileSystemEventService.ts runs the listener before the working
-/// copy service creates the files. Keep it outside the exclusive file job:
-/// confirmation and the returned edits need the workbench that awaits the job.
-struct CreateParticipant<'a> {
-    workbench: &'a WeakEntity<Workbench>,
-    window: AnyWindowHandle,
-    guard: &'a SaveGuard,
-    models: &'a mut SaveActionModels,
-    pending: &'a [ExclusiveCreate],
-    undo_group: u64,
-    label: Option<&'a str>,
-}
-
-impl CreateParticipant<'_> {
-    fn current(&self, w: &Workbench) -> bool {
-        self.guard.is_current(w) && self.models.is_current(w) && self.pending.iter().all(|create| self.guard.allows_create(w, &create.path()))
-    }
-
-    async fn run(&mut self, group: &[Value], cx: &mut AsyncApp) -> Result<(), String> {
-        let Some((edit, before)) = self.request(group, cx).await? else { return self.recheck(cx).await };
-        let (batch, _) = prepare_save_edits(&edit["edits"], self.guard.destination())?;
-        let edits = batch.as_array().ok_or_else(|| "Invalid onWillCreateFiles workspace edit".to_owned())?;
-        if edits.is_empty() { return self.recheck(cx).await }
-        let paths = edited_files(self.guard, edits)?;
-        self.models.include(&paths, before);
-        if !paths.is_empty() {
-            // Siblings must exist before the create. Recheck the selection and
-            // aliases before reading them, then again after the asynchronous reads.
-            if self.pending.iter().any(|create| paths.contains(&create.path())) {
-                return Err("onWillCreateFiles cannot edit a file before it is created".to_owned());
-            }
-            self.recheck(cx).await?;
-            load_save_text(self.workbench, cx, self.guard, self.models, paths).await?;
-        }
-        self.recheck(cx).await?;
-        let workbench = self.workbench;
-        workbench.update(cx, |w, cx| {
-            if !self.current(w) || !edits.iter().all(|edit| allowed_in_save(self.guard, w, edit)) {
-                return Err("Canceled".to_owned());
-            }
-            w.apply_workspace_text_edits(batch.as_ref(), &Value::Null, self.undo_group, self.label, cx)
-                .map_err(|error| error["message"].as_str().unwrap_or_default().to_owned())?;
-            self.guard.changed(w);
-            self.models.changed(w);
-            Ok(())
-        }).map_err(|error| error.to_string())?
-    }
-
-    /// Also recheck the selected file and outstanding siblings after an empty
-    /// response, a timeout or an explicit Skip Changes.
-    async fn recheck(&self, cx: &mut AsyncApp) -> Result<(), String> {
-        let paths = self.pending.iter().map(ExclusiveCreate::path).collect();
-        if !self.guard.check_side_files(self.models.paths(), paths, cx).await
-            || !self.workbench.update(cx, |w, _| self.current(w)).unwrap_or(false)
-        {
-            return Err("Canceled".to_owned());
-        }
-        Ok(())
-    }
-
-    async fn request(&self, group: &[Value], cx: &mut AsyncApp) -> Result<Option<(Value, SaveActionModels)>, String> {
-        let request = self.workbench.update(cx, |w, _| {
-            if !self.current(w) { return Err("Canceled".to_owned()) }
-            let timeout = w.setting("files.participants.timeout");
-            let millis = timeout.as_f64().unwrap_or_default();
-            if millis <= 0.0 { return Ok(None) }
-            let files = self.pending.iter().zip(group).map(|(create, edit)| {
-                json!({ "target": create_target(&create.path(), &edit["newResource"]["path"]) })
-            }).collect();
-            let before = SaveActionModels::before_participant(w);
-            let args = vec![json!(FileOperation::Create as u8), Value::Array(files), timeout];
-            let call = w.host.call_cancellable("ExtHostFileSystemEventService", "$onWillRunFileOperation", args);
-            Ok(Some((call, Duration::from_millis(millis as u64), before)))
-        }).map_err(|error| error.to_string())??;
-        let Some((call, timeout, before)) = request else { return Ok(None) };
-        // Dropping the receiver cancels the host request. The deadline never
-        // applies to the user's confirmation or Refactor Preview.
-        let mut data = match select(call, cx.background_executor().timer(timeout)).await {
-            Either::Left((Ok(Ok(data)), _)) => data,
-            Either::Left((Ok(Err(error)), _)) => {
-                eprintln!("[file participants] {error}");
-                return Ok(None);
-            }
-            Either::Left((Err(_), _)) => return Err("Canceled".to_owned()),
-            Either::Right(_) => return Ok(None),
-        };
-        if data.is_null() { return Ok(None) }
-        let edits = data["edit"]["edits"].as_array().ok_or_else(|| "Invalid onWillCreateFiles workspace edit".to_owned())?;
-        if edits.is_empty() { return Ok(None) }
-        if edits.iter().any(|edit| kind(edit) != EditKind::Text || !edit["textEdit"].is_object()) {
-            return Err("Save As supports only text edits from onWillCreateFiles".to_owned());
-        }
-        let needs_confirmation = edits.iter().any(|edit| edit["metadata"]["needsConfirmation"] == true);
-        let names = data["extensionNames"].as_array().map(Vec::as_slice).unwrap_or_default();
-        let answer = self.ask(cx, |w, window, cx| {
-            w.confirm_participant_edits(FileOperation::Create as u64, names, needs_confirmation, window, cx)
-        }).await?;
-        if answer.is_null() { return Ok(None) }
-        let preview = answer.as_bool().ok_or_else(|| "Invalid file participant confirmation".to_owned())?;
-        let edit = if preview || needs_confirmation {
-            self.ask(cx, |w, window, cx| w.preview_workspace_edit(&data["edit"], window, cx)).await?
-        } else {
-            data["edit"].take()
-        };
-        Ok(Some((edit, before)))
-    }
-
-    async fn ask(&self, cx: &mut AsyncApp, ask: impl FnOnce(&mut Workbench, &mut Window, &mut Context<Workbench>) -> Outcome) -> Result<Value, String> {
-        let Ok(Ok(Some(answer))) = self.window.update(cx, |_, window, cx| {
-            self.workbench.update(cx, |w, cx| self.current(w).then(|| ask(w, window, cx)))
-        }) else { return Err("Canceled".to_owned()) };
-        match answer {
-            Outcome::Ready(result) => result,
-            Outcome::Pending(pending) => pending.await.map_err(|_| "Canceled".to_owned())?,
-        }.map_err(|error| error["message"].as_str().unwrap_or("Canceled").to_owned())
-    }
-}
-
-fn create_target(path: &Path, uri_path: &Value) -> Value {
-    // fsPath lowercases the Windows drive. Both events carry its URI spelling.
-    let mut target = crate::editor::uri_value("file", path);
-    if cfg!(windows) { target["path"].clone_from(uri_path); }
-    target
-}
-
-async fn create_in_save(workbench: &WeakEntity<Workbench>, cx: &mut AsyncApp, guard: &SaveGuard, models: &SaveActionModels, create: ExclusiveCreate, uri_path: &Value, group: u64) -> Result<(), String> {
-    let path = create.path();
-    let receiver = workbench.update(cx, |w, _| {
-        if !guard.is_current(w) || !models.is_current(w) || !guard.allows_create(w, &path) { return None }
-        let (reply, receiver) = oneshot::channel();
-        drop(w.host.run_files(FileJob::CreateExclusive(Box::new(create), group, reply)));
-        Some(receiver)
-    }).map_err(|error| error.to_string())?.ok_or_else(|| "Canceled".to_owned())?;
-    let files::operations::CreatedFile { undo, written } = receiver.await.map_err(|_| "Canceled".to_owned())?.map_err(|error| error.message)?;
-    // Even a failed write or a stale save must leave the creation undoable.
-    let current = workbench.update(cx, |w, _| {
-        w.push_file_undo(undo);
-        if written.is_ok() {
-            // Report the create without reloading any live side model.
-            w.host.send("ExtHostFileSystemEventService", "$onDidRunFileOperation", vec![
-                json!(FileOperation::Create as u8), json!([{ "target": create_target(&path, uri_path) }]),
-            ]);
-        }
-        guard.is_current(w) && models.is_current(w) && guard.allows_create(w, &path)
-    }).map_err(|error| error.to_string())?;
-    if !current { return Err("Canceled".to_owned()) }
-    written.map_err(|error| error.message)
-}
-
-fn allowed_in_save(guard: &SaveGuard, w: &Workbench, edit: &Value) -> bool {
-    use super::host_requests::uri_parts;
-    match kind(edit) {
-        EditKind::Text => edit["textEdit"].is_object()
-            && (edit["textEdit"]["insertAsSnippet"] != true || guard.allows_interactive_edits())
-            && uri_parts(&edit["resource"]).is_ok_and(|(scheme, path)| guard.allows_text_edit(w, scheme, &path)),
-        // SaveActionModels cannot pin a notebook across a participant wait.
-        // Reject the whole batch before any earlier text or file edits run.
-        EditKind::Cell => false,
-        EditKind::File => matches!(guard, SaveGuard::SaveAs(_)), // Checked as an ExclusiveCreate.
-    }
 }
 
 /// `IPosition` with a 1-based UTF-16 column.

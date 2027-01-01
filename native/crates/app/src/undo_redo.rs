@@ -69,19 +69,6 @@ pub struct ResourceEditStackSnapshot {
     pub elements: Vec<u64>,
 }
 
-/// A Save As snapshot names one reservation, even if a model at the same URI
-/// is removed and a new one is staged before the old save finishes.
-pub(crate) struct StagedSnapshot {
-    before: ResourceEditStackSnapshot,
-    id: u64,
-}
-
-struct StagedStack {
-    id: u64,
-    future: Vec<u64>,
-    superseded: Option<Box<dyn Fn() -> bool>>,
-}
-
 /// What the caller does next for an undo or redo.
 pub enum Next<E> {
     Done,
@@ -135,8 +122,6 @@ pub struct UndoRedoService<E> {
     /// Boxed: a tree node keeps room for 11 values, and a 376 byte element left half of each empty.
     elements: BTreeMap<u64, Box<StackElement<E>>>,
     stacks: BTreeMap<String, ResourceEditStack>,
-    /// Save As temporarily protects shared elements on both sides of the undo stack.
-    staged: BTreeMap<String, StagedStack>,
     next_id: u64,
     next_order: u64,
     uri_comparison_key_computers: HashMap<String, fn(&Path) -> String>,
@@ -146,7 +131,7 @@ pub struct UndoRedoService<E> {
 
 impl<E> Default for UndoRedoService<E> {
     fn default() -> Self {
-        UndoRedoService { elements: BTreeMap::new(), stacks: BTreeMap::new(), staged: BTreeMap::new(), next_id: 1, next_order: 1, uri_comparison_key_computers: HashMap::new(), warnings: Vec::new() }
+        UndoRedoService { elements: BTreeMap::new(), stacks: BTreeMap::new(), next_id: 1, next_order: 1, uri_comparison_key_computers: HashMap::new(), warnings: Vec::new() }
     }
 }
 
@@ -186,16 +171,9 @@ impl<E: Split> UndoRedoService<E> {
         for (key, label) in resources {
             let stack = self.stacks.entry(key.clone()).or_insert_with(|| ResourceEditStack { label, past: Vec::new(), future: Vec::new(), locked: false, version: 1 });
             let future = std::mem::take(&mut stack.future);
+            dropped_future |= !future.is_empty();
             stack.past.push(id);
             stack.version += 1;
-            if future.is_empty() { continue }
-            // Hold the original redo branch once. A later Undo of a staged edit
-            // creates a new future, which the next edit discards as usual.
-            if let Some(save) = self.staged.get_mut(&key) && save.future.is_empty() && future[0] < save.id {
-                save.future = future;
-                continue;
-            }
-            dropped_future = true;
             let label = stack.label.clone();
             for future in future {
                 self.remove_resource(future, &key, &label, RemovedResourceReason::NoParallelUniverses);
@@ -298,9 +276,8 @@ impl<E: Split> UndoRedoService<E> {
 
     /// `removeElements`: the resource's stack goes; the workspace elements on it can no longer run in it.
     pub fn remove_elements(&mut self, key: &str) {
-        let held = self.staged.remove(key).map(|save| save.future).unwrap_or_default();
         let Some(stack) = self.stacks.remove(key) else { return };
-        for id in stack.past.iter().chain(&stack.future).chain(&held) {
+        for id in stack.past.iter().chain(&stack.future) {
             self.remove_resource(*id, key, &stack.label, RemovedResourceReason::ExternalRemoval);
         }
         self.collect_garbage();
@@ -334,56 +311,9 @@ impl<E: Split> UndoRedoService<E> {
         ResourceEditStackSnapshot { key: key.to_owned(), elements }
     }
 
-    /// Allocate an id between the original stack and its temporary edits. That
-    /// boundary lets peer undo/redo check a shared id without scanning history.
-    pub(crate) fn stage_snapshot(&mut self, key: &str) -> Option<StagedSnapshot> {
-        if self.staged.contains_key(key) { return None }
-        let id = self.next_id;
-        self.next_id += 1;
-        self.staged.insert(key.to_owned(), StagedStack { id, future: Vec::new(), superseded: None });
-        Some(StagedSnapshot { before: self.create_snapshot(key), id })
-    }
-
-    /// The workbench owns the model revision. Consult it only when a peer wants
-    /// the original workspace edit, after the current participant has finished editing.
-    pub(crate) fn watch_staged_revision(&mut self, save: &StagedSnapshot, superseded: impl Fn() -> bool + 'static) {
-        if let Some(stack) = self.staged.get_mut(&save.before.key).filter(|stack| stack.id == save.id) {
-            stack.superseded = Some(Box::new(superseded));
-        }
-    }
-
-    /// Apply the usual branch change unless rollback already put the future back.
-    pub(crate) fn finish_staging(&mut self, save: &StagedSnapshot) {
-        let key = save.before.key.as_str();
-        if self.staged.get(key).is_some_and(|stack| stack.id == save.id) {
-            self.release_staged_stack(key);
-        }
-    }
-
-    fn release_staged_stack(&mut self, key: &str) {
-        let Some(held) = self.staged.remove(key).filter(|stack| !stack.future.is_empty()) else { return };
-        let label = self.stacks[key].label.clone();
-        for id in held.future {
-            self.remove_resource(id, key, &label, RemovedResourceReason::NoParallelUniverses);
-        }
-        self.collect_garbage();
-    }
-
-    /// Return whether this reservation restored history for disposal. A stale
-    /// save must leave a replacement model's stack and cache entry alone.
-    pub(crate) fn restore_staged_snapshot(&mut self, save: &StagedSnapshot) -> bool {
-        if self.staged.get(&save.before.key).is_none_or(|stack| stack.id != save.id) { return false }
-        self.restore_snapshot_inner(&save.before, true);
-        !save.before.elements.is_empty() && self.has_elements(&save.before.key)
-    }
-
     /// `restoreSnapshot`: the stack keeps the elements up to the first that differs from the snapshot; a stack
     /// left empty goes.
     pub fn restore_snapshot(&mut self, snapshot: &ResourceEditStackSnapshot) {
-        self.restore_snapshot_inner(snapshot, false);
-    }
-
-    fn restore_snapshot_inner(&mut self, snapshot: &ResourceEditStackSnapshot, staged: bool) {
         let Some(stack) = self.stacks.get_mut(&snapshot.key) else { return };
         let mut is_ok = true;
         let mut index = 0;
@@ -412,19 +342,9 @@ impl<E: Split> UndoRedoService<E> {
         }
         if let Some(after) = remove_past_after {
             stack.past.truncate(after);
-            // Every redo depends on that discarded past. The loop above
-            // already included all of them in the removed resources.
-            stack.future.clear();
-        } else if let Some(before) = remove_future_before {
-            stack.future.drain(..=before);
         }
-        // Restore only the exact branch that followed the surviving past. A peer may
-        // have invalidated or split a workspace operation while the save was pending.
-        if staged && stack.future.is_empty()
-            && let Some(held) = self.staged.get_mut(&snapshot.key)
-            && snapshot.elements[stack.past.len()..].iter().eq(held.future.iter().rev())
-        {
-            stack.future = std::mem::take(&mut held.future);
+        if let Some(before) = remove_future_before {
+            stack.future.drain(..=before);
         }
         stack.version += 1;
         let label = stack.label.clone();
@@ -466,7 +386,6 @@ impl<E: Split> UndoRedoService<E> {
 
     /// "Undo this File": the element splits, this resource's part runs.
     pub fn undo_this_file(&mut self, prompt: ConfirmWorkspaceUndo) -> Next<E> {
-        if self.workspace_staged(prompt.id, &prompt.snapshot) { return Next::Done }
         if self.elements.contains_key(&prompt.id) {
             self.split_workspace_element(prompt.id, Direction::Undo, &[]);
         }
@@ -658,31 +577,10 @@ impl<E: Split> UndoRedoService<E> {
         stack.version += 1;
     }
 
-    // A peer must not split an original workspace edit (or flush all its
-    // stacks) because staged text temporarily hides its past or future.
-    fn workspace_staged(&mut self, id: u64, snapshot: &[(String, Option<u64>)]) -> bool {
-        if self.staged.is_empty() { return false }
-        for (key, _) in snapshot {
-            let Some(save) = self.staged.get(key).filter(|save| id < save.id) else { continue };
-            if !save.superseded.as_ref().is_some_and(|check| check()) {
-                return true;
-            }
-            // The newer edit already prevents rollback. Keep its branch and
-            // let the peer use the normal workspace split rules immediately.
-            self.release_staged_stack(key);
-        }
-        false
-    }
-
     /// `_checkWorkspaceUndo` / `_checkWorkspaceRedo`: `None` when the element can run in every resource, else
     /// what `_tryToSplitAndUndo` makes of it.
     fn check_workspace(&mut self, key: &str, id: u64, snapshot: &[(String, Option<u64>)], direction: Direction, check_invalidated: bool) -> Option<Next<E>> {
-        if self.workspace_staged(id, snapshot) {
-            return Some(Next::Done);
-        }
-        // Releasing a superseded Save As can drop the last reference to the
-        // redo element while preparation is waiting for a model.
-        let Some(element) = self.elements.get(&id) else { return Some(Next::Done) };
+        let element = &self.elements[&id];
         let Kind::Workspace { removed, invalidated } = &element.kind else { unreachable!("a resource element is not checked across files") };
         let label = element.label.as_str();
         let unavailable = if removed.is_empty() && check_invalidated { invalidated } else { removed };
@@ -775,8 +673,7 @@ impl<E: Split> UndoRedoService<E> {
                 continue;
             }
             let replacement = individual.remove(&key).map(|part| self.insert(part));
-            // A resource may have been deleted while "Undo this File" was open.
-            let Some(stack) = self.stacks.get_mut(&key) else { continue };
+            let stack = self.stacks.get_mut(&key).expect("a workspace element's stacks exist");
             let ids = match direction {
                 Direction::Undo => &mut stack.past,
                 Direction::Redo => &mut stack.future,
@@ -840,7 +737,7 @@ impl<E: Split> UndoRedoService<E> {
 
     /// Elements no stack holds any more are gone; a running one stays until it finishes or fails.
     fn collect_garbage(&mut self) {
-        let held: HashSet<u64> = self.stacks.values().flat_map(|stack| stack.past.iter().chain(&stack.future)).chain(self.staged.values().flat_map(|save| &save.future)).copied().collect();
+        let held: HashSet<u64> = self.stacks.values().flat_map(|stack| stack.past.iter().chain(&stack.future)).copied().collect();
         self.elements.retain(|id, element| held.contains(id) || element.actual.is_none());
     }
 }

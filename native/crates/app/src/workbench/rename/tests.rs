@@ -12,54 +12,6 @@ use crate::host_sync::{HostMessage, HostSync};
 use crate::languages::Languages;
 use crate::theme::load_theme;
 
-#[cfg(windows)]
-#[test]
-fn save_as_accepts_only_the_selected_allowed_unc_file_and_keeps_its_model_path() {
-    let target = Path::new(r"\\Selected\Share\folder\target.txt");
-    let selected = crate::editor::uri_value("file", target);
-    let mut folded = selected.clone();
-    folded["authority"] = json!("selected");
-    let edits = json!([{ "resource": selected, "textEdit": {} }, { "resource": folded, "textEdit": {} }]);
-    files::unc::restrict_unc_access_on_this_thread(Some(&[]));
-    let blocked = prepare_save_edits(&edits, Some(target)).is_err();
-    files::unc::restrict_unc_access_on_this_thread(Some(&["selected", "other"]));
-    let prepared = prepare_save_edits(&edits, Some(target));
-    let local = prepare_save_edits(&edits, Some(Path::new(r"C:\folder\target.txt"))).is_err();
-    let create = prepare_save_edits(&json!([{ "newResource": selected }]), Some(target)).is_err();
-    let rejected = [
-        ("authority", "other"),
-        ("path", "/Share/folder/side.txt"),
-        ("path", "/share/folder/target.txt"),
-        ("path", "/Share/folder/./target.txt"),
-        ("path", "/Share/alias/../folder/target.txt"),
-        ("query", "ref"),
-        ("fragment", "anchor"),
-    ].map(|(key, value)| {
-        let mut batch = edits.clone();
-        batch[1]["resource"][key] = json!(value);
-        prepare_save_edits(&batch, Some(target)).is_err()
-    });
-    let raw = json!([{ "resource": { "scheme": "file", "path": target }, "textEdit": {} }]);
-    let alias = prepare_save_edits(&raw, Some(target)).is_err();
-    files::unc::restrict_unc_access_on_this_thread(None);
-
-    assert!(blocked && local && create && alias);
-    assert_eq!(rejected, [true; 7]);
-    let (prepared, _) = prepared.unwrap();
-    for edit in prepared.as_array().unwrap() {
-        assert_eq!(edit["resource"], selected);
-        assert_eq!(super::super::host_requests::uri_parts(&edit["resource"]).unwrap().1, target);
-    }
-    assert_eq!(edits[1]["resource"], folded);
-}
-
-#[cfg(not(windows))]
-#[test]
-fn save_as_rejects_an_authority_even_if_the_file_uri_path_matches_the_target() {
-    let edits = json!([{ "resource": { "scheme": "file", "authority": "other", "path": "/folder/target.txt" }, "textEdit": {} }]);
-    assert!(prepare_save_edits(&edits, Some(Path::new("/folder/target.txt"))).is_err());
-}
-
 /// A folder with `a.txt` holding two uses of `main`, the cursor at its start, and one rename provider.
 fn open(cx: &mut TestAppContext, supports_resolve: bool) -> (gpui::Entity<Workbench>, &mut VisualTestContext, Receiver<HostMessage>) {
     let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
