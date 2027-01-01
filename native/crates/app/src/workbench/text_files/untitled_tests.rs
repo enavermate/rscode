@@ -197,6 +197,116 @@ fn draft_in_two_diffs<'a>(name: &str, cx: &'a mut TestAppContext) -> Untitled<'a
     s
 }
 
+/// sideBySideEditorInput.ts `saveResultToEditor`: a diff with different sides gives way to the saved primary.
+#[gpui::test]
+fn save_all_replaces_a_diff_whose_only_working_copy_is_an_untitled_draft(cx: &mut TestAppContext) {
+    let mut s = draft_in_two_diffs("diff-save-all", cx);
+    s.run("workbench.action.closeActiveEditor", vec![]);
+    let cursor = crate::editor::Position::new(0, 3);
+    s.workbench.update(s.cx, |w, _| {
+        assert_eq!(w.editors.editors.len(), 1);
+        assert!(w.editors.active_diff().is_some());
+        w.editors.active_mut().unwrap().move_to(cursor, false);
+    });
+    let saved = s.dir.join("saved.txt");
+    s.run("saveAll", vec![]);
+    s.cx.simulate_new_path_selection(|_| Some(saved.clone()));
+    s.cx.run_until_parked();
+    assert_eq!(std::fs::read(&saved).unwrap(), b"draft");
+    assert!(!s.exists("Untitled-1"));
+    s.read(|w| {
+        assert_eq!(w.editors.editors.len(), 1);
+        assert!(w.editors.active_diff().is_none());
+        let editor = w.editors.tab_model(0);
+        assert!(editor.document().is("file", &saved));
+        assert!(!editor.preview && !editor.is_dirty());
+        assert_eq!(editor.selection().head, cursor);
+    });
+    s.run("workbench.action.closeActiveEditor", vec![]);
+    assert!(s.read(|w| w.editors.editors.is_empty() && w.dialogs.is_empty()));
+}
+
+/// editorService.ts `save` replaces an untitled input across groups. Each group can already have
+/// another diff of that draft or a tab for the destination.
+#[gpui::test]
+fn save_all_replaces_shared_diff_drafts_in_each_group_and_keeps_unrelated_edits(cx: &mut TestAppContext) {
+    let mut s = draft_in_two_diffs("diff-save-all-groups", cx);
+    s.run("workbench.action.splitEditor", vec![]);
+    let saved = s.dir.join("saved.txt");
+    std::fs::write(&saved, "old").unwrap();
+    let (group, existing) = s.workbench.update_in(s.cx, |w, window, cx| {
+        w.open_file(saved.clone(), false, window, cx);
+        (w.editors.id, w.editors.active_tab().unwrap().model_id)
+    });
+    s.run("saveAll", vec![]);
+    s.new_untitled_file(None);
+    s.set_value("Untitled-2", "unrelated edits");
+    let unrelated = s.read(|w| w.editors.active_tab().unwrap().model_id);
+    s.cx.simulate_new_path_selection(|_| Some(saved.clone()));
+    s.cx.run_until_parked();
+    assert_eq!(std::fs::read(&saved).unwrap(), b"draft");
+    assert!(!s.exists("Untitled-1"));
+    s.read(|w| {
+        assert_eq!(w.editors.id, group);
+        let active = w.editors.active_tab().unwrap();
+        assert_eq!(active.model_id, unrelated);
+        assert!(active.is_dirty());
+        assert_eq!(active.document().lines[0], "unrelated edits");
+        assert!(w.editors.diffs.is_empty());
+        assert_eq!(w.editors.all_tabs().count(), 3);
+        let tabs: Vec<_> = w.editors.all_tabs().filter(|tab| tab.document().is("file", &saved)).collect();
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs[0].model_id, existing);
+        assert!(tabs.iter().all(|tab| !tab.preview && !tab.is_dirty() && tab.document().lines[0] == "draft"));
+        assert!(std::rc::Rc::ptr_eq(&tabs[0].model, &tabs[1].model));
+    });
+}
+
+#[gpui::test]
+fn cancelled_or_failed_save_all_preserves_both_diffs_and_their_draft(cx: &mut TestAppContext) {
+    let mut s = draft_in_two_diffs("diff-save-all-failed", cx);
+    let ids = s.read(|w| w.editors.editors.iter().map(|tab| tab.model_id).collect::<Vec<_>>());
+    for destination in [None, Some(s.dir.join("User"))] {
+        let crate::commands::Outcome::Pending(mut saved) = s.workbench.update(s.cx, |w, cx| w.save_all(true, cx)) else { panic!("Save All waits for the picker") };
+        s.cx.run_until_parked();
+        s.cx.simulate_new_path_selection(|_| destination.clone());
+        s.cx.run_until_parked();
+        assert_eq!(saved.try_recv().unwrap(), Some(Ok(json!(false))));
+        s.read(|w| {
+            assert_eq!(w.editors.editors.iter().map(|tab| tab.model_id).collect::<Vec<_>>(), ids);
+            for index in 0..2 {
+                let draft = w.editors.tab_model(index);
+                assert!(draft.document().is("untitled", Path::new("Untitled-1")) && draft.is_dirty());
+                assert_eq!(draft.document().lines[0], "draft   ");
+            }
+        });
+    }
+}
+
+#[gpui::test]
+fn save_all_keeps_a_diff_that_only_uses_the_draft_as_its_original(cx: &mut TestAppContext) {
+    let mut s = draft_in_two_diffs("diff-save-all-original", cx);
+    let (other, saved) = (s.dir.join("other.txt"), s.dir.join("saved.txt"));
+    std::fs::write(&other, "other").unwrap();
+    let original = crate::editor::uri_value("untitled", Path::new("Untitled-1"));
+    s.run("_workbench.diff", vec![original, crate::editor::uri_value("file", &other)]);
+    let tab = s.read(|w| w.editors.active_tab().unwrap().model_id);
+    s.run("saveAll", vec![]);
+    s.workbench.update(s.cx, |w, cx| w.update_model("file", &other, "new edits", false, cx));
+    s.cx.simulate_new_path_selection(|_| Some(saved.clone()));
+    s.cx.run_until_parked();
+    assert_eq!(std::fs::read(saved).unwrap(), b"draft");
+    assert_eq!(std::fs::read(&other).unwrap(), b"other");
+    s.read(|w| {
+        assert_eq!(w.editors.active_tab().unwrap().model_id, tab);
+        let diff = w.editors.active_diff().unwrap();
+        assert!(w.editors.model(&diff.original.scheme, &diff.original.path).is_some());
+        let editor = w.editors.tab_model(w.editors.active_index().unwrap());
+        assert!(editor.document().is("file", &other) && editor.is_dirty());
+        assert_eq!(editor.document().lines[0], "new edits");
+    });
+}
+
 #[gpui::test]
 fn closing_one_of_two_diffs_keeps_the_shared_draft(cx: &mut TestAppContext) {
     let mut s = draft_in_two_diffs("diff-close-one", cx);
@@ -354,7 +464,7 @@ fn a_second_save_dialog_of_a_saved_draft_leaves_the_new_draft_alone(cx: &mut Tes
     assert!(s.is_dirty("Untitled-1"));
 }
 
-/// The same with the draft in two groups: the group that still shows it has no text to write over the saved file.
+/// The first save replaces the draft in both groups. The second picker cannot overwrite its result.
 #[gpui::test]
 fn a_second_save_dialog_of_a_split_draft_keeps_the_saved_file(cx: &mut TestAppContext) {
     let mut s = untitled("second-save-split", "{}", cx);
@@ -371,6 +481,7 @@ fn a_second_save_dialog_of_a_split_draft_keeps_the_saved_file(cx: &mut TestAppCo
         s.cx.run_until_parked();
     }
     assert_eq!((first.try_recv().unwrap(), second.try_recv().unwrap()), (Some(true), Some(false)));
+    assert_eq!(s.read(|w| w.editors.all_tabs().filter(|tab| tab.document().is("file", &saved)).count()), 2);
     assert_eq!(std::fs::read_to_string(&saved).unwrap(), "first");
 }
 

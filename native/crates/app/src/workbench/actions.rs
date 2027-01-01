@@ -334,7 +334,10 @@ impl Workbench {
 
     /// The group and index of the tab the host names `id`.
     fn find_tab(&self, id: &str) -> Option<(u32, usize)> {
-        self.groups_in_grid_order().into_iter().find_map(|group| self.host.group_tab_ids(&self.editors, group).iter().position(|tab| tab == id).map(|index| (group, index)))
+        self.groups_in_grid_order().into_iter().find_map(|group| {
+            let (editors, _) = self.editors.group_tabs(group);
+            editors.iter().position(|editor| self.host.published_tab_id(group, editor) == Some(id)).map(|index| (group, index))
+        })
     }
 
     /// mainThreadEditorTabs.ts `$closeTab`: the tabs named by `tab_ids` close group by group as `closeEditors` closes

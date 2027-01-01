@@ -31,7 +31,7 @@ use super::text_input::SavePhase;
 use crate::commands::Outcome;
 use crate::editor::model_service::compute_edits;
 use crate::editor::view_state::{self, ViewStates};
-use crate::editor::{EditReason, OpenEditor, OpenError, TextDocument, TextModel, on_disk, uri_string};
+use crate::editor::{EditReason, OpenEditor, OpenError, SharedModel, TextDocument, TextModel, on_disk, uri_string};
 use crate::host_sync::FileJob;
 use crate::languages::{BINARY_TEXT_FILE_MODE, PLAINTEXT};
 use crate::notifications::{Action, Notification, Run, Severity};
@@ -759,8 +759,8 @@ impl Workbench {
     }
 
     /// `doSaveAsTextFile` and `editorService.saveAs`: the target's model takes the source's text, encoding, more
-    /// specific language, indentation and EOL and is saved; then the source reverts and the target's editor
-    /// takes the source editor's place with its cursors and scroll.
+    /// specific language, indentation and EOL. After a successful write the target's editor takes the
+    /// source editor's place with its cursors and scroll.
     pub(super) fn do_save_as(&mut self, scheme: &str, path: &Path, target: PathBuf, options: SaveOptions, cx: &mut Context<Self>) -> bool {
         let Some(source) = self.editors.model(scheme, path) else { return false };
         // Before the target takes the text: `save` writes no read-only model.
@@ -808,6 +808,7 @@ impl Workbench {
         target_model.document_mut().encoding = encoding;
         target_model.document_mut().eol = eol;
         target_model.set_indentation(indentation);
+        let saved_draft = (scheme == "untitled").then(|| target_model.model.clone());
         let target_language = target_model.document().language_id.clone();
         if language != PLAINTEXT && target_language == PLAINTEXT {
             self.set_model_language("file", &target, &language, cx);
@@ -816,26 +817,75 @@ impl Workbench {
         if saved_now(saved) != Some(true) {
             return false;
         }
-        let source_index = self.editors.editors.iter().position(|editor| editor.document().is(scheme, path));
-        match scheme {
-            "untitled" => {
+        if let Some(saved) = saved_draft {
+            self.replace_saved_draft(path, &saved);
+            if self.editors.model(scheme, path).is_some() {
                 self.revert_untitled(path, cx);
-                self.editors.models.retain(|model| !model.document().is("untitled", path));
+                // A draft can still be the original side of an unrelated diff.
+                let _ = self.editors.release_models_except(std::time::Instant::now(), |model| !model.document().is(scheme, path));
             }
-            _ => {
-                if let Err(error) = self.revert_text_file(scheme, path, cx) {
-                    eprintln!("reverting {}: {error}", path.display());
-                }
+        } else {
+            let source_index = self.editors.editors.iter().position(|editor| editor.document().is(scheme, path));
+            if let Err(error) = self.revert_text_file(scheme, path, cx) {
+                eprintln!("reverting {}: {error}", path.display());
             }
-        }
-        if let Some(source_index) = source_index {
-            self.replace_editor_with_model(source_index, &target);
-            let editor = self.editors.active_mut().expect("just shown");
-            editor.set_selections(selections);
-            editor.scroll = scroll;
+            if let Some(source_index) = source_index {
+                self.replace_editor_with_model(source_index, &target);
+                let editor = self.editors.active_mut().expect("just shown");
+                editor.set_selections(selections);
+                editor.scroll = scroll;
+            }
         }
         self.editors_changed(cx);
         true
+    }
+
+    /// sideBySideEditorInput.ts `saveResultToEditor` and editorService.ts `save`: the saved primary
+    /// replaces every input for the draft, with one pinned file tab per group. Keep the draft
+    /// registered until even the last diff has given up its modified side.
+    fn replace_saved_draft(&mut self, path: &Path, saved: &SharedModel) {
+        let mut shown = false;
+        for group in self.editors.group_ids_mru() {
+            let (tabs, active) = self.editors.group_tabs(group);
+            let sources: Vec<_> = (0..tabs.len()).filter(|&index| self.group_working_copy(group, index).document().is("untitled", path)).collect();
+            let Some(&first) = sources.first() else { continue };
+            let source = active.filter(|index| sources.contains(index)).unwrap_or(first);
+            let existing = tabs.iter().position(|tab| Rc::ptr_eq(&tab.model, saved));
+            // Replacing a side-by-side input also removes its secondary group.
+            if sources.iter().any(|&index| self.editors.side_by_sides.get(&tabs[index].model_id) == Some(&self.editors.id)) {
+                self.leave_side_group();
+            }
+            self.with_group(group, |w| {
+                let destination = existing.unwrap_or(source);
+                if existing.is_none() || active == Some(source) {
+                    let tab = &w.editors.editors[source];
+                    let view_id = w.editors.diffs.get(&tab.model_id).and_then(|diff| diff.modified_editor.as_ref())
+                        .unwrap_or_else(|| w.group_working_copy(group, source)).model_id;
+                    let viewport = w.editors.viewport;
+                    let state = w.editors.code_editor_mut(view_id).map(|editor| {
+                        editor.sync_with_model();
+                        editor.view_state(viewport)
+                    });
+                    match existing {
+                        Some(index) => w.editors.activate(index),
+                        None => w.editors.replace_model(source, saved.clone()),
+                    }
+                    if let Some(state) = state {
+                        let editor = &mut w.editors.editors[destination];
+                        editor.sync_with_model();
+                        editor.restore_view_state(&state, viewport);
+                    }
+                }
+                w.editors.pin(destination);
+                for index in sources.into_iter().rev() {
+                    if index != destination { w.editors.close(index); }
+                }
+            });
+            shown = true;
+        }
+        if shown {
+            self.editors.models.retain(|model| !Rc::ptr_eq(&model.model, saved));
+        }
     }
 
     /// `replaceEditors`: the editor at `index` closes and `target`'s editor shows in its place, the one already open
