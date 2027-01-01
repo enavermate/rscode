@@ -811,7 +811,7 @@ fn save_as_checks_all_file_operations_before_starting_a_source_action(cx: &mut T
 #[gpui::test]
 fn save_as_rejects_an_unsafe_edit_before_changing_a_side_model_or_file(cx: &mut TestAppContext) {
     for case in ["overwrite", "overwrite-new", "delete", "userdata", "query", "hardlink"] {
-        let mut s = untitled(&format!("save-as-unsafe-{case}"), "{}", cx);
+        let mut s = untitled(&format!("save-as-rejected-{case}"), "{}", cx);
         let (source, target) = (s.dir.join("source.txt"), s.dir.join("saved.txt"));
         let (other, side) = (s.dir.join("other.txt"), s.dir.join("side.txt"));
         std::fs::write(&other, "other").unwrap();
