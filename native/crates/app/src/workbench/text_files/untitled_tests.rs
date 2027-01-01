@@ -197,6 +197,21 @@ fn draft_in_two_diffs<'a>(name: &str, cx: &'a mut TestAppContext) -> Untitled<'a
     s
 }
 
+#[gpui::test]
+fn closing_one_of_two_diffs_keeps_the_shared_draft(cx: &mut TestAppContext) {
+    let mut s = draft_in_two_diffs("diff-close-one", cx);
+    s.run("workbench.action.closeActiveEditor", vec![]);
+    s.read(|w| {
+        assert!(w.dialogs.is_empty());
+        assert_eq!(w.editors.editors.len(), 1);
+        assert!(w.editors.tab_model(0).is_dirty());
+        assert_eq!(w.editors.tab_model(0).document().lines[0], "draft   ");
+        assert!(w.text_files.reverted_drafts.is_empty());
+    });
+    s.run("workbench.action.closeActiveEditor", vec![]);
+    assert_eq!(s.read(|w| w.dialogs.len()), 1);
+}
+
 fn close_shared_draft(s: &mut Untitled<'_>, button: usize) {
     s.run("workbench.action.closeAllEditors", vec![]);
     let name = s.name("Untitled-1");

@@ -428,7 +428,7 @@ impl Workbench {
         let mut prompt_by_copy = HashMap::new();
         let mut dirty = Vec::new();
         for &index in &indices {
-            if !self.should_confirm_close(index) { continue }
+            if !self.should_confirm_close(index, |other| indices.contains(&other)) { continue }
             let copy = self.tab_working_copy(&self.editors.editors[index]);
             prompt_by_copy.entry(Rc::as_ptr(&copy.model)).or_insert_with(|| {
                 let prompt = dirty.len();
@@ -473,6 +473,11 @@ impl Workbench {
                     let save = workbench.update(cx, |w, cx| {
                         let Some(index) = origin.tabs.iter().find_map(|&tab| w.close_tab_index(group, tab)) else { return Ok(None) };
                         // Swapping the sides of a diff keeps its tab but changes the working copy.
+                        // editorGroupView.ts doHandleCloseConfirmation rechecks after the prompt.
+                        // A file saved in the meantime needs neither another write nor an old revision.
+                        if origin.scheme == "file" && !w.group_working_copy(group, index).is_dirty() {
+                            return if !origin.rejected.get() && origin.revision_in(w).is_some() { Ok(None) } else { Err(()) };
+                        }
                         if !origin.is_current(w) { return Err(()) }
                         let untitled = origin.scheme == "untitled";
                         if untitled && !w.reserve_draft_close(origin) {
@@ -500,7 +505,7 @@ impl Workbench {
                             let copy = w.tab_working_copy(editor);
                             if !expected.ptr_eq(&Rc::downgrade(&copy.model)) { return None }
                             close.push(index);
-                            let needs_confirmation = w.should_confirm_close(index);
+                            let needs_confirmation = w.should_confirm_close(index, |other| target_tabs.contains_key(&w.editors.editors[other].model_id));
                             let Some(prompt) = *prompt else {
                                 if needs_confirmation { return None } // The tab became dirty while we waited.
                                 continue;
@@ -556,14 +561,21 @@ impl Workbench {
 
     /// editorGroupView.ts `doHandleCloseConfirmation` and `isOpenedInOtherGroup`: a diff can close when its
     /// primary side has a tab of its own. Closing that file still asks when it only remains in a diff.
-    fn should_confirm_close(&self, index: usize) -> bool {
+    fn should_confirm_close(&self, index: usize, closing: impl Fn(usize) -> bool) -> bool {
         if !self.tab_is_dirty(index) {
             return false;
         }
-        if let Some(diff) = self.editors.diffs.get(&self.editors.editors[index].model_id)
-            && self.editors.editors.iter().any(|other| other.document().is(&diff.modified.scheme, &diff.modified.path))
-        {
-            return false;
+        if let Some(diff) = self.editors.diffs.get(&self.editors.editors[index].model_id) {
+            if self.editors.editors.iter().any(|other| other.document().is(&diff.modified.scheme, &diff.modified.path)) {
+                return false;
+            }
+            // Reverting an untitled input disposes it. Keep a draft still edited by a
+            // different diff in this group, but confirm once when closing both views.
+            if diff.modified.scheme == "untitled" && self.editors.editors.iter().enumerate().any(|(at, other)| {
+                at != index && self.editors.diffs.get(&other.model_id).is_some_and(|input| input.modified == diff.modified) && !closing(at)
+            }) {
+                return false;
+            }
         }
         !self.tab_is_opened_in_other_group(index)
     }

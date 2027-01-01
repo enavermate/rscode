@@ -206,6 +206,21 @@ fn swapping_a_diff_during_close_never_saves_or_closes_the_replacement(cx: &mut T
 }
 
 #[gpui::test]
+fn a_file_saved_while_its_close_prompt_is_open_can_close(cx: &mut TestAppContext) {
+    let (dir, workbench, id, cx) = dirty_diff("diff-already-saved", cx);
+    let closing = host_close(&workbench, &id, cx);
+    type_at(&workbench, 1, "new ", cx);
+    workbench.update_in(cx, |workbench, window, cx| {
+        drop(workbench.execute_command("workbench.action.files.save", vec![], window, cx));
+    });
+    cx.run_until_parked();
+    assert!(!workbench.read_with(cx, |workbench, _| workbench.editors.tab_model(0).is_dirty()));
+    answer_close(&workbench, closing, 0, true, cx);
+    assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "one\nnew xTWO\nthree\ninserted\nfour");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui::test]
 fn a_diff_close_keeps_edits_made_during_the_prompt_and_can_save_them(cx: &mut TestAppContext) {
     let (dir, workbench, id, cx) = dirty_diff("diff-tab-save", cx);
     let closing = host_close(&workbench, &id, cx);
