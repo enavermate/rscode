@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use super::Workbench;
 use super::action_widget::Anchor;
 use super::editor_message::MessagePart;
+use super::text_files::SaveGuard;
 use crate::action_list::{Item, ItemKind};
 use crate::commands::Outcome;
 use crate::editor::{OpenEditor, Position, Selection, char_column, expand_tabs, utf16_column};
@@ -468,7 +469,7 @@ impl Workbench {
         self.apply_code_action_in_save(item, set, (retrigger, preview), window, None, cx)
     }
 
-    fn apply_code_action_in_save(&mut self, item: CodeActionItem, set: Rc<CodeActionSet>, (retrigger, preview): (bool, bool), window: AnyWindowHandle, close: Option<Rc<super::actions::CloseOrigin>>, cx: &mut Context<Self>) -> Task<()> {
+    fn apply_code_action_in_save(&mut self, item: CodeActionItem, set: Rc<CodeActionSet>, (retrigger, preview): (bool, bool), window: AnyWindowHandle, guard: Option<SaveGuard>, cx: &mut Context<Self>) -> Task<()> {
         let supports_resolve = self.language_features.registration(item.handle).is_some_and(|registration| registration.supports_resolve);
         let resolve = match supports_resolve && item.action["edit"].is_null() && item.action["cacheId"].is_array() {
             true => Some(self.resolve_code_action(&item)),
@@ -481,33 +482,32 @@ impl Workbench {
             {
                 merge_resolved_code_action(&mut action, resolved);
             }
-            let applied = if let Some(guard) = &close {
+            // After resolution, validate and apply the whole text batch and advance the target
+            // revision in one update. A command or a preview could resume after the guard went stale.
+            let applied = if let Some(guard) = &guard {
                 workbench.update(cx, |w, cx| {
                     if !guard.is_current(w) { return false }
                     let edit = &action["edit"];
-                    // Only edits of the closing draft may run on this path, after resolution.
                     let allowed = action["command"].is_null() && (edit.is_null() || edit["edits"].as_array().is_some_and(|edits| {
                         edits.iter().all(|edit| edit["textEdit"].is_object() && edit["metadata"]["needsConfirmation"] != true && edit["textEdit"]["insertAsSnippet"] != true
-                            && super::host_requests::uri_parts(&edit["resource"]).is_ok_and(|(scheme, path)| scheme == "untitled" && path == guard.path))
+                            && super::host_requests::uri_parts(&edit["resource"]).is_ok_and(|(scheme, path)| guard.allows_text_edit(w, scheme, &path)))
                     }));
                     if allowed && (edit.is_null() || w.apply_workspace_text_edits(&edit["edits"], &Value::Null, files::operations::new_undo_group(), action["title"].as_str(), cx).is_ok()) {
                         guard.changed(w);
-                        true
-                    } else {
-                        guard.rejected.set(true);
-                        w.notify_error(crate::nls::localize_args("rscode/workbench/textFiles#sourceActionStopped", "Save As stopped because a source action could not be applied to this draft safely.", &[]));
-                        false
+                        return true;
                     }
+                    guard.reject();
+                    w.notify_error(crate::nls::localize_args("rscode/workbench/textFiles#sourceActionStopped", "Save As stopped because a source action could not be applied safely.", &[]));
+                    false
                 }).unwrap_or(false)
+            } else if action["edit"]["edits"].as_array().is_some_and(|edits| !edits.is_empty()) {
+                apply_code_action_edit(&workbench, action["edit"].clone(), action["title"].as_str().unwrap_or_default(), preview, window, cx).await
             } else {
-                match action["edit"]["edits"].as_array().is_some_and(|edits| !edits.is_empty()) {
-                    true => apply_code_action_edit(&workbench, action["edit"].clone(), action["title"].as_str().unwrap_or_default(), preview, window, cx).await,
-                    false => true,
-                }
+                true
             };
             let command = window.update(cx, |_, window, cx| {
                 workbench.update(cx, |workbench, cx| {
-                    if !applied || close.is_some() {
+                    if !applied || guard.is_some() {
                         return None;
                     }
                     let command = action["command"]["id"].as_str()?;
@@ -687,7 +687,8 @@ impl Workbench {
     }
 
     /// `hasDecoration`: another glyph margin decoration on the 1-based line, a breakpoint
-    /// (breakpointEditorContribution.ts), a stack frame (callStackEditorContribution.ts) or a test (testingDecorations.ts).
+    /// (breakpointEditorContribution.ts), a stack frame (callStackEditorContribution.ts), a test (testingDecorations.ts) or
+    /// an extension's `gutterIconPath`.
     fn glyph_margin_decorated(&self, editor: &OpenEditor, line: u32) -> bool {
         let uri = editor.document().uri_string();
         let path = editor.document().path.to_string_lossy().into_owned();
@@ -695,6 +696,7 @@ impl Workbench {
         self.debug.model.breakpoints_in(&uri).any(|breakpoint| breakpoint.line_number() == line)
             || self.stack_frame_glyph(editor, line).is_some()
             || tests_shown && !self.tests_at_line(&path, line).is_empty()
+            || !self.gutter_icon_decorations(&Self::decorations_on(editor, line as usize - 1..=line as usize - 1)).is_empty()
     }
 
     /// `computeLightBulbInfo`: the icon for AI and preferred quick fixes and the title with the keybinding.

@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use exthost::scan::scan_extension;
 use gpui::{TestAppContext, VisualTestContext};
@@ -262,17 +262,588 @@ fn save_all_replaces_shared_diff_drafts_in_each_group_and_keeps_unrelated_edits(
     });
 }
 
+fn save_all_as(s: &mut Untitled<'_>, destination: Option<PathBuf>) -> futures::channel::oneshot::Receiver<Result<Value, Value>> {
+    let crate::commands::Outcome::Pending(saved) = s.workbench.update(s.cx, |w, cx| w.save_all(true, cx)) else { panic!("Save All waits for the picker") };
+    s.cx.run_until_parked();
+    s.cx.simulate_new_path_selection(|_| destination.clone());
+    s.cx.run_until_parked();
+    saved
+}
+
+fn draft_on_both_sides(s: &mut Untitled<'_>) -> u32 {
+    let path = s.create(json!({ "content": "shared" }));
+    let uri = crate::editor::uri_value("untitled", &path);
+    s.run("_workbench.diff", vec![uri.clone(), uri, Value::Null, json!([null, { "pinned": true }])]);
+    s.workbench.update(s.cx, |w, _| {
+        let id = w.editors.active_tab().unwrap().model_id;
+        let input = w.editors.diffs.get_mut(&id).unwrap();
+        input.original_editor.as_mut().unwrap().move_to(crate::editor::Position::new(0, 1), false);
+        input.modified_editor.as_mut().unwrap().move_to(crate::editor::Position::new(0, 4), false);
+        id
+    })
+}
+
+/// sideBySideEditorInput.ts `saveResultToEditor`: identical inputs keep two views of the saved primary.
+#[gpui::test]
+fn saving_an_identical_diff_keeps_both_views_and_confirms_closing_the_one_dirty_tab(cx: &mut TestAppContext) {
+    let mut s = untitled("diff-save-identical", r#"{ "window.dialogStyle": "custom" }"#, cx);
+    s.workbench.update(s.cx, |w, _| w.skip_dialogs = false);
+    let old = draft_on_both_sides(&mut s);
+    let target = s.dir.join("saved.txt");
+    let mut saved = save_all_as(&mut s, Some(target.clone()));
+    assert_eq!(saved.try_recv().unwrap(), Some(Ok(json!(true))));
+    assert!(!s.exists("Untitled-1"));
+    s.read(|w| {
+        assert!(w.editors.diffs.is_empty());
+        assert_eq!(w.editors.editors.len(), 1);
+        let primary = w.editors.active_tab().unwrap();
+        assert_ne!(primary.model_id, old);
+        assert!(w.editors.plain_side_by_sides.contains(&primary.model_id));
+        let secondary = w.editors.group_active_tab(w.editors.side_group().unwrap()).unwrap();
+        assert_ne!(primary.model_id, secondary.model_id);
+        assert!(std::rc::Rc::ptr_eq(&primary.model, &secondary.model));
+        assert!(primary.document().is("file", &target) && !primary.is_dirty());
+        assert!(!primary.preview && !secondary.preview);
+        assert_eq!(primary.selection().head, crate::editor::Position::new(0, 4));
+        assert_eq!(secondary.selection().head, crate::editor::Position::new(0, 1));
+    });
+    let owner = s.workbench.update(s.cx, |w, cx| {
+        let owner = w.editors.id;
+        w.activate_group(w.editors.side_group().unwrap());
+        w.update_model("file", &target, "shared\nchanged", false, cx);
+        w.editors.active_mut().unwrap().move_to(crate::editor::Position::new(1, 3), false);
+        owner
+    });
+    s.run("workbench.action.closeActiveEditor", vec![]);
+    s.workbench.update(s.cx, |w, cx| {
+        assert_eq!(w.editors.side_group_owner(w.editors.id), Some(owner));
+        assert_eq!(w.dialogs.len(), 1, "the secondary pane closes with its owner");
+        w.close_custom_dialog(1, cx);
+    });
+    s.cx.run_until_parked();
+    assert!(s.read(|w| w.editors.id == owner && w.editors.editors.is_empty() && w.editors.side_by_sides.is_empty()));
+    assert_eq!(std::fs::read(&target).unwrap(), b"shared");
+    s.run("workbench.action.reopenClosedEditor", vec![]);
+    s.read(|w| {
+        let primary = w.editors.active_tab().unwrap();
+        let secondary = w.editors.group_active_tab(w.editors.side_group().unwrap()).unwrap();
+        assert!(primary.document().is("file", &target));
+        assert!(std::rc::Rc::ptr_eq(&primary.model, &secondary.model));
+    });
+    s.workbench.update(s.cx, |w, cx| {
+        w.activate_group(w.editors.side_group().unwrap());
+        w.update_model("file", &target, "saved from secondary", false, cx);
+    });
+    s.run("workbench.action.closeActiveEditor", vec![]);
+    s.workbench.update(s.cx, |w, cx| {
+        assert_eq!(w.editors.side_group_owner(w.editors.id), Some(owner));
+        assert_eq!(w.dialogs.len(), 1);
+        w.close_custom_dialog(0, cx);
+    });
+    s.cx.run_until_parked();
+    assert!(s.read(|w| w.editors.id == owner && w.editors.editors.is_empty() && w.editors.side_by_sides.is_empty()));
+    assert_eq!(std::fs::read(&target).unwrap(), b"saved from secondary");
+}
+
+#[gpui::test]
+fn closing_a_saved_pair_does_not_discard_after_switching_to_an_unrelated_group(cx: &mut TestAppContext) {
+    let mut s = untitled("diff-close-other-owner", r#"{ "window.dialogStyle": "custom" }"#, cx);
+    s.workbench.update(s.cx, |w, _| w.skip_dialogs = false);
+    draft_on_both_sides(&mut s);
+    let target = s.dir.join("saved.txt");
+    let mut saved = save_all_as(&mut s, Some(target.clone()));
+    assert_eq!(saved.try_recv().unwrap(), Some(Ok(json!(true))));
+    let owner = s.workbench.update(s.cx, |w, cx| {
+        w.update_model("file", &target, "keep", false, cx);
+        w.editors.id
+    });
+    s.run("workbench.action.newGroupRight", vec![]);
+    let other = s.workbench.update(s.cx, |w, _| {
+        let other = w.editors.id;
+        w.activate_group(owner);
+        w.activate_group(w.editors.side_group().unwrap());
+        other
+    });
+    s.run("workbench.action.closeActiveEditor", vec![]);
+    s.workbench.update(s.cx, |w, cx| {
+        assert_eq!(w.dialogs.len(), 1);
+        w.activate_group(other);
+        w.close_custom_dialog(1, cx);
+    });
+    s.cx.run_until_parked();
+    s.read(|w| {
+        assert_eq!(w.editors.id, other);
+        let tab = w.editors.group_active_tab(owner).unwrap();
+        assert!(w.editors.identical_secondary(tab).is_some());
+        assert!(tab.is_dirty());
+        assert_eq!(tab.document().lines[0], "keep");
+    });
+}
+
+#[gpui::test]
+fn saving_an_identical_diff_does_not_convert_the_existing_plain_file_tab(cx: &mut TestAppContext) {
+    let mut s = untitled("diff-save-identical-existing", r#"{ "window.dialogStyle": "custom" }"#, cx);
+    let target = s.dir.join("existing.txt");
+    std::fs::write(&target, "old").unwrap();
+    let existing = s.workbench.update_in(s.cx, |w, window, cx| {
+        w.skip_dialogs = false;
+        w.open_file(target.clone(), true, window, cx);
+        w.editors.active_tab().unwrap().model_id
+    });
+    draft_on_both_sides(&mut s);
+    let mut saved = save_all_as(&mut s, Some(target.clone()));
+    assert_eq!(saved.try_recv().unwrap(), Some(Ok(json!(true))));
+    s.read(|w| {
+        assert_eq!(w.editors.editors.len(), 2);
+        let plain = w.editors.editors.iter().find(|tab| tab.model_id == existing).unwrap();
+        let pair = w.editors.active_tab().unwrap();
+        assert!(!w.editors.side_by_sides.contains_key(&existing));
+        assert!(w.editors.side_by_sides.contains_key(&pair.model_id));
+        assert!(std::rc::Rc::ptr_eq(&plain.model, &pair.model));
+        assert_ne!(w.host.published_tab_id(w.editors.id, plain), w.host.published_tab_id(w.editors.id, pair));
+    });
+    s.workbench.update(s.cx, |w, cx| w.update_model("file", &target, "later", false, cx));
+    s.run("workbench.action.closeActiveEditor", vec![]);
+    s.read(|w| {
+        assert!(w.dialogs.is_empty() && w.editors.side_by_sides.is_empty());
+        let file = w.editors.active_tab().unwrap();
+        assert_eq!(file.model_id, existing);
+        assert!(file.is_dirty());
+        assert_eq!(file.document().lines[0], "later");
+    });
+    s.run("workbench.action.reopenClosedEditor", vec![]);
+    s.read(|w| {
+        assert_eq!(w.editors.editors.len(), 2);
+        let plain = w.editors.editors.iter().find(|tab| tab.model_id == existing).unwrap();
+        let pair = w.editors.active_tab().unwrap();
+        let secondary = w.editors.group_active_tab(w.editors.side_group().unwrap()).unwrap();
+        assert!(!w.editors.side_by_sides.contains_key(&existing));
+        assert!(std::rc::Rc::ptr_eq(&plain.model, &pair.model));
+        assert!(std::rc::Rc::ptr_eq(&plain.model, &secondary.model));
+        assert!(plain.is_dirty());
+        assert_eq!(plain.document().lines[0], "later");
+    });
+    // Discard reverts through the plain editor. The pair still has its cursor on the removed
+    // line when close_confirmed closes it before another frame can sync the views.
+    s.workbench.update(s.cx, |w, cx| {
+        assert_eq!(w.editors.editors[0].model_id, existing);
+        assert_eq!(w.editors.active_index(), Some(1));
+        w.update_model("file", &target, "later\nsecond", false, cx);
+        let pair = &mut w.editors.editors[1];
+        pair.sync_with_model();
+        pair.move_to(crate::editor::Position::new(1, 3), false);
+        w.editors.activate(0);
+        w.editors_changed(cx);
+    });
+    s.run("workbench.action.closeAllEditors", vec![]);
+    s.workbench.update(s.cx, |w, cx| {
+        assert_eq!(w.dialogs.len(), 1);
+        assert_eq!(w.editors.editors[1].selection().head.line, 1);
+        w.close_custom_dialog(1, cx);
+    });
+    s.cx.run_until_parked();
+    assert!(s.read(|w| w.dialogs.is_empty() && w.editors.editors.is_empty() && w.editors.side_by_sides.is_empty()));
+    assert_eq!(std::fs::read(&target).unwrap(), b"shared");
+}
+
+/// A pending Save As can return focus to the secondary pane or leave another tab active.
+#[gpui::test]
+fn save_as_of_a_saved_pair_replaces_its_owner_and_preserves_both_views(cx: &mut TestAppContext) {
+    let mut s = untitled("diff-pair-save-again", "{}", cx);
+    let source = s.dir.join("first.txt");
+    std::fs::write(&source, "old").unwrap();
+    let (owner, plain) = s.workbench.update_in(s.cx, |w, window, cx| {
+        w.skip_dialogs = false;
+        w.open_file(source.clone(), true, window, cx);
+        (w.editors.id, w.editors.active_tab().unwrap().model_id)
+    });
+    draft_on_both_sides(&mut s);
+    let mut saved = save_all_as(&mut s, Some(source.clone()));
+    assert_eq!(saved.try_recv().unwrap(), Some(Ok(json!(true))));
+    s.workbench.update(s.cx, |w, cx| {
+        w.update_model("file", &source, "shared\nedited", false, cx);
+        w.editors.active_mut().unwrap().move_to(crate::editor::Position::new(1, 4), false);
+        w.activate_group(w.editors.side_group().unwrap());
+        w.editors.active_mut().unwrap().sync_with_model();
+        w.editors.active_mut().unwrap().move_to(crate::editor::Position::new(1, 1), false);
+    });
+    for (name, secondary_focused) in [("second.txt", true), ("third.txt", false)] {
+        let target = s.dir.join(name);
+        s.workbench.update(s.cx, |w, _| {
+            w.leave_side_group();
+            if secondary_focused { w.activate_group(w.editors.side_group().unwrap()); }
+        });
+        s.run("workbench.action.files.saveAs", vec![]);
+        if secondary_focused {
+            assert!(s.read(|w| w.editors.side_group_owner(w.editors.id) == Some(owner)));
+        }
+        s.cx.simulate_new_path_selection(|_| Some(target.clone()));
+        s.cx.run_until_parked();
+        assert_eq!(std::fs::read(&target).unwrap(), b"shared\nedited");
+        assert_eq!(std::fs::read(&source).unwrap(), b"shared");
+        s.read(|w| {
+            let tabs = w.editors.group_tabs(owner).0;
+            assert_eq!(tabs.len(), 2);
+            assert_eq!(tabs[0].model_id, plain);
+            assert!(tabs[0].document().is("file", &source));
+            let pair = w.editors.group_active_tab(owner).unwrap();
+            let secondary = w.editors.identical_secondary(pair).expect("two views of the new file");
+            assert!(pair.document().is("file", &target));
+            assert_eq!(pair.selection().head, crate::editor::Position::new(1, 4));
+            assert_eq!(secondary.selection().head, crate::editor::Position::new(1, 1));
+            assert_eq!(w.editors.id, if secondary_focused { w.editors.side_by_sides[&pair.model_id] } else { owner });
+            assert!(!w.editors.models.iter().any(|file| file.document().is("file", &target)));
+        });
+    }
+}
+
+/// FormatOnSaveParticipant can complete asynchronously even when it finds no formatter.
+#[gpui::test]
+fn save_all_waits_for_format_on_save_without_a_provider_before_replacing_both_diffs(cx: &mut TestAppContext) {
+    let mut s = draft_in_two_diffs("diff-save-all-no-formatter", cx);
+    s.workbench.update(s.cx, |w, _| w.update_user_setting("editor.formatOnSave", json!(true)));
+    let target = s.dir.join("saved.txt");
+    let mut saved = save_all_as(&mut s, Some(target.clone()));
+    assert_eq!(saved.try_recv().unwrap(), Some(Ok(json!(true))));
+    assert_eq!(std::fs::read(&target).unwrap(), b"draft");
+    assert!(!s.exists("Untitled-1"));
+    s.read(|w| {
+        assert!(w.editors.diffs.is_empty());
+        assert_eq!(w.editors.editors.len(), 1);
+        let file = w.editors.tab_model(0);
+        assert!(file.document().is("file", &target) && !file.is_dirty() && !file.preview);
+    });
+    s.run("workbench.action.closeActiveEditor", vec![]);
+    assert!(s.read(|w| w.editors.editors.is_empty() && w.dialogs.is_empty()));
+}
+
+fn format_save_all(s: &mut Untitled<'_>) {
+    s.workbench.update(s.cx, |w, _| {
+        w.update_user_setting("editor.formatOnSave", json!(true));
+        w.language_features.register("$registerDocumentFormattingSupport", vec![json!(9), json!("*"), json!({ "value": "test.ext" }), json!("Formatter")]);
+    });
+}
+
+fn pending_formatter(s: &Untitled<'_>) -> HostMessage {
+    s.host.try_iter().find(|m| m.method == "$provideDocumentFormattingEdits").expect("Save As waits for formatting")
+}
+
+fn delayed_auto_save(s: &mut Untitled<'_>) {
+    s.workbench.update(s.cx, |w, cx| {
+        w.update_user_setting("files.autoSave", json!("afterDelay"));
+        w.update_user_setting("files.autoSaveDelay", json!(50));
+        w.auto_save_models_changed(cx);
+    });
+    s.cx.run_until_parked();
+}
+
+fn advance_auto_save(s: &mut Untitled<'_>) {
+    s.workbench.update(s.cx, |_, cx| cx.notify());
+    s.cx.run_until_parked();
+    s.cx.executor().advance_clock(Duration::from_millis(60));
+    s.cx.run_until_parked();
+}
+
+#[gpui::test]
+fn configuring_a_default_formatter_does_not_keep_the_save_as_destination_reserved(cx: &mut TestAppContext) {
+    let mut s = draft_in_two_diffs("diff-save-configure-formatter", cx);
+    format_save_all(&mut s);
+    delayed_auto_save(&mut s);
+    s.workbench.update(s.cx, |w, _| {
+        w.language_features.register("$registerDocumentFormattingSupport", vec![json!(10), json!("*"), json!({ "value": "test.second" }), json!("Second")]);
+    });
+    let target = s.dir.join("saved.txt");
+    let mut saved = save_all_as(&mut s, Some(target.clone()));
+    assert_eq!(saved.try_recv().unwrap(), Some(Ok(json!(true))));
+    assert_eq!(std::fs::read(&target).unwrap(), b"draft");
+    s.workbench.update(s.cx, |w, cx| {
+        let configure = w.notifications.model.items.iter().find(|item| {
+            item.priority == crate::notifications::Priority::Silent && item.primary.iter().any(|action| action.label == "Configure...")
+        }).expect("the formatter notification is still waiting for a choice");
+        assert!(w.notifications.replies.contains_key(&configure.key));
+        assert!(!w.save_as_pending("file", &target));
+        w.update_model("file", &target, "manual   ", false, cx);
+    });
+    s.run("workbench.action.files.save", vec![]);
+    assert_eq!(std::fs::read(&target).unwrap(), b"manual");
+    s.workbench.update(s.cx, |w, cx| w.update_model("file", &target, "automatic", false, cx));
+    advance_auto_save(&mut s);
+    assert_eq!(std::fs::read(&target).unwrap(), b"automatic");
+}
+
+fn organize_imports_on_save(s: &mut Untitled<'_>) {
+    s.workbench.update(s.cx, |w, _| {
+        w.update_user_setting("editor.codeActionsOnSave", json!({ "source.organizeImports": "explicit" }));
+        w.language_features.register("$registerCodeActionSupport", vec![json!(7), json!("*"), json!({}), json!("test"), json!("test.ext"), json!(true)]);
+    });
+}
+
+fn pending_organize_imports(s: &Untitled<'_>) -> HostMessage {
+    s.host.try_iter().find(|m| m.method == "$provideCodeActions" && m.args[3]["only"] == "source.organizeImports").unwrap()
+}
+
+#[gpui::test]
+fn save_all_keeps_a_newer_diff_draft_and_accepts_the_next_save_participants_edits(cx: &mut TestAppContext) {
+    let mut s = draft_in_two_diffs("diff-save-all-newer", cx);
+    format_save_all(&mut s);
+    delayed_auto_save(&mut s);
+    let target = s.dir.join("saved.txt");
+    let mut saved = save_all_as(&mut s, Some(target.clone()));
+    let formatter = pending_formatter(&s);
+    assert_eq!(formatter.args[1]["scheme"], "file");
+    assert!(saved.try_recv().unwrap().is_none() && !target.exists());
+    s.set_value("Untitled-1", "later");
+    advance_auto_save(&mut s);
+    assert!(!target.exists(), "a pending destination cannot auto save the older draft");
+    let formatted = json!([{ "range": { "startLineNumber": 1, "startColumn": 1, "endLineNumber": 1, "endColumn": 1 }, "text": "formatted " }]);
+    formatter.reply.unwrap().send(Ok(formatted.clone())).unwrap();
+    s.cx.run_until_parked();
+    assert_eq!(saved.try_recv().unwrap(), Some(Ok(json!(false))));
+    assert!(!target.exists());
+    s.read(|w| {
+        assert!(w.editors.model("file", &target).is_none(), "no stale copy for auto save");
+        assert_eq!(w.editors.diffs.len(), 2);
+        for index in 0..2 {
+            let draft = w.editors.tab_model(index);
+            assert!(draft.is_dirty());
+            assert_eq!(draft.document().lines[0], "later");
+        }
+    });
+    organize_imports_on_save(&mut s);
+    let mut saved = save_all_as(&mut s, Some(target.clone()));
+    let action = pending_organize_imports(&s);
+    let mut insert = formatted[0].clone();
+    insert["text"] = json!("ordered ");
+    action.reply.unwrap().send(Ok(json!({ "actions": [{
+        "title": "Order", "kind": "source.organizeImports", "edit": { "edits": [{ "resource": action.args[1], "textEdit": insert }] }
+    }] }))).unwrap();
+    s.cx.run_until_parked();
+    pending_formatter(&s).reply.unwrap().send(Ok(formatted)).unwrap();
+    s.cx.run_until_parked();
+    assert_eq!(saved.try_recv().unwrap(), Some(Ok(json!(true))));
+    assert_eq!(std::fs::read(&target).unwrap(), b"formatted ordered later");
+    assert!(!s.exists("Untitled-1"));
+    s.read(|w| {
+        assert!(w.editors.diffs.is_empty());
+        let file = w.editors.tab_model(0);
+        assert!(file.document().is("file", &target) && !file.is_dirty());
+        assert_eq!(file.document().lines[0], "formatted ordered later");
+    });
+}
+
+#[gpui::test]
+fn save_as_accepts_a_source_action_editing_the_destination_and_another_file(cx: &mut TestAppContext) {
+    let mut s = draft_in_two_diffs("diff-save-action-batch", cx);
+    organize_imports_on_save(&mut s);
+    let target = s.dir.join("saved.txt");
+    let other = s.dir.join("other.txt");
+    std::fs::write(&other, "other").unwrap();
+    s.workbench.update_in(s.cx, |w, window, cx| w.open_file(other.clone(), true, window, cx));
+    let mut saved = save_all_as(&mut s, Some(target.clone()));
+    let action = pending_organize_imports(&s);
+    let insert = json!({ "range": { "startLineNumber": 1, "startColumn": 1, "endLineNumber": 1, "endColumn": 1 }, "text": "ordered " });
+    action.reply.unwrap().send(Ok(json!({ "actions": [{
+        "title": "Order", "kind": "source.organizeImports", "edit": { "edits": [
+            { "resource": action.args[1], "textEdit": insert },
+            { "resource": crate::editor::uri_value("file", &other), "textEdit": insert }
+        ] }
+    }] }))).unwrap();
+    s.cx.run_until_parked();
+    assert_eq!(saved.try_recv().unwrap(), Some(Ok(json!(true))));
+    assert_eq!(std::fs::read(&target).unwrap(), b"ordered draft");
+    assert_eq!(std::fs::read(&other).unwrap(), b"other");
+    assert!(!s.exists("Untitled-1"));
+    s.read(|w| {
+        assert!(w.editors.diffs.is_empty());
+        assert!(!w.editors.model("file", &target).unwrap().is_dirty());
+        let edited = w.editors.model("file", &other).unwrap();
+        assert!(edited.is_dirty());
+        assert_eq!(edited.document().lines[0], "ordered other");
+    });
+}
+
+#[gpui::test]
+fn save_as_rejects_an_action_requiring_confirmation_before_applying_any_edits(cx: &mut TestAppContext) {
+    let mut s = draft_in_two_diffs("diff-save-action-confirm", cx);
+    organize_imports_on_save(&mut s);
+    delayed_auto_save(&mut s);
+    let target = s.dir.join("saved.txt");
+    let other = s.dir.join("other.txt");
+    std::fs::write(&other, "other").unwrap();
+    let mut saved = save_all_as(&mut s, Some(target.clone()));
+    let action = pending_organize_imports(&s);
+    let insert = json!({ "range": { "startLineNumber": 1, "startColumn": 1, "endLineNumber": 1, "endColumn": 1 }, "text": "unexpected " });
+    action.reply.unwrap().send(Ok(json!({ "actions": [{
+        "title": "Confirm", "kind": "source.organizeImports", "edit": { "edits": [
+            { "resource": crate::editor::uri_value("file", &other), "textEdit": insert },
+            { "resource": action.args[1], "textEdit": insert, "metadata": { "needsConfirmation": true } }
+        ] }
+    }] }))).unwrap();
+    advance_auto_save(&mut s);
+    assert_eq!(saved.try_recv().unwrap(), Some(Ok(json!(false))));
+    assert!(!target.exists());
+    assert_eq!(std::fs::read(&other).unwrap(), b"other");
+    assert!(s.is_dirty("Untitled-1"));
+    s.read(|w| {
+        assert_eq!(w.editors.diffs.len(), 2);
+        assert!(w.editors.model("file", &target).is_none());
+        assert!(w.editors.model("file", &other).is_none());
+    });
+}
+
+#[gpui::test]
+fn save_all_does_not_save_over_edits_to_the_target_while_the_formatter_is_pending(cx: &mut TestAppContext) {
+    let mut s = draft_in_two_diffs("diff-save-all-target-changed", cx);
+    format_save_all(&mut s);
+    delayed_auto_save(&mut s);
+    let target = s.dir.join("existing.txt");
+    std::fs::write(&target, "old").unwrap();
+    s.workbench.update_in(s.cx, |w, window, cx| w.open_file(target.clone(), true, window, cx));
+    let mut saved = save_all_as(&mut s, Some(target.clone()));
+    let formatter = pending_formatter(&s);
+    s.workbench.update(s.cx, |w, cx| w.update_model("file", &target, "another edit", false, cx));
+    advance_auto_save(&mut s);
+    assert_eq!(std::fs::read(&target).unwrap(), b"old");
+    formatter.reply.unwrap().send(Ok(json!([]))).unwrap();
+    s.cx.run_until_parked();
+    assert_eq!(saved.try_recv().unwrap(), Some(Ok(json!(false))));
+    assert_eq!(std::fs::read(&target).unwrap(), b"old");
+    assert!(s.is_dirty("Untitled-1"));
+    s.read(|w| {
+        assert_eq!(w.editors.diffs.len(), 2);
+        let file = w.editors.model("file", &target).unwrap();
+        assert!(file.is_dirty());
+        assert_eq!(file.document().lines[0], "another edit");
+    });
+    advance_auto_save(&mut s);
+    assert_eq!(std::fs::read(&target).unwrap(), b"another edit", "automatic saves resume after the reservation ends");
+}
+
+#[gpui::test]
+fn pending_save_as_excludes_other_saves_of_its_target_and_restores_prior_edits_on_cancel(cx: &mut TestAppContext) {
+    let mut s = draft_in_two_diffs("diff-save-all-reserved", cx);
+    let target = s.dir.join("existing.txt");
+    let other = s.dir.join("other.txt");
+    std::fs::write(&target, "old").unwrap();
+    std::fs::write(&other, "other").unwrap();
+    format_save_all(&mut s);
+    delayed_auto_save(&mut s);
+    s.workbench.update_in(s.cx, |w, window, cx| {
+        w.open_file(other.clone(), true, window, cx);
+        w.open_file(target.clone(), true, window, cx);
+        w.update_model("file", &target, "prior edits", false, cx);
+        w.auto_save_models_changed(cx); // A timer already exists when Save As starts.
+    });
+    s.cx.run_until_parked();
+    let mut saved = s.workbench.update(s.cx, |w, cx| {
+        w.do_save_as("untitled", Path::new("Untitled-1"), target.clone(), Default::default(), cx)
+    });
+    s.cx.run_until_parked();
+    let formatter = pending_formatter(&s);
+    let uri = crate::editor::uri_value("file", &target);
+    s.workbench.update(s.cx, |w, cx| {
+        let mut explicit = w.try_save_document(&uri, cx).unwrap();
+        assert_eq!(explicit.try_recv().unwrap(), Some(false));
+        let mut competing = w.do_save_as("untitled", Path::new("Untitled-1"), target.clone(), Default::default(), cx);
+        assert_eq!(competing.try_recv().unwrap(), Some(false));
+        w.update_model("file", &other, "independent", false, cx);
+    });
+    s.run("workbench.action.files.saveWithoutFormatting", vec![]);
+    s.run("workbench.files.action.saveIgnoreModifiedSince", vec![uri]);
+    advance_auto_save(&mut s);
+    assert!(saved.try_recv().unwrap().is_none());
+    assert_eq!(std::fs::read(&target).unwrap(), b"old");
+    assert_eq!(std::fs::read(&other).unwrap(), b"independent");
+    s.set_value("Untitled-1", "new draft");
+    formatter.reply.unwrap().send(Ok(json!([]))).unwrap();
+    s.cx.run_until_parked();
+    assert_eq!(saved.try_recv().unwrap(), Some(false));
+    s.read(|w| {
+        let file = w.editors.model("file", &target).unwrap();
+        assert_eq!(file.document().lines[0], "prior edits");
+        assert!(file.is_dirty());
+    });
+    advance_auto_save(&mut s);
+    assert_eq!(std::fs::read(&target).unwrap(), b"prior edits");
+}
+
+#[gpui::test]
+fn discarding_the_diff_draft_does_not_release_its_staged_target_for_auto_save(cx: &mut TestAppContext) {
+    let mut s = draft_in_two_diffs("diff-save-discard-pending", cx);
+    format_save_all(&mut s);
+    delayed_auto_save(&mut s);
+    let target = s.dir.join("existing.txt");
+    std::fs::write(&target, "original").unwrap();
+    let mut saved = save_all_as(&mut s, Some(target.clone()));
+    let formatter = pending_formatter(&s);
+    close_shared_draft(&mut s, 1);
+    advance_auto_save(&mut s);
+    assert_eq!(std::fs::read(&target).unwrap(), b"original");
+    formatter.reply.unwrap().send(Ok(json!([]))).unwrap();
+    s.cx.run_until_parked();
+    assert_eq!(saved.try_recv().unwrap(), Some(Ok(json!(false))));
+    assert!(s.read(|w| w.editors.model("file", &target).is_none() && !w.save_as_pending("file", &target)));
+    advance_auto_save(&mut s);
+    assert_eq!(std::fs::read(&target).unwrap(), b"original");
+}
+
+#[gpui::test]
+fn save_all_keeps_a_file_that_appears_while_formatting_the_diff_draft(cx: &mut TestAppContext) {
+    let mut s = draft_in_two_diffs("diff-save-all-target-appeared", cx);
+    format_save_all(&mut s);
+    for (name, held_by_host) in [("appeared.txt", false), ("opened.txt", true)] {
+        let target = s.dir.join(name);
+        let mut saved = save_all_as(&mut s, Some(target.clone()));
+        let formatter = pending_formatter(&s);
+        if held_by_host {
+            let uri = crate::editor::uri_value("file", &target);
+            s.workbench.update(s.cx, |w, cx| w.try_open_document(&uri, &json!({}), &Value::Null, false, cx)).unwrap();
+        }
+        std::fs::write(&target, "another writer").unwrap();
+        formatter.reply.unwrap().send(Ok(json!([]))).unwrap();
+        s.cx.run_until_parked();
+        assert_eq!(saved.try_recv().unwrap(), Some(Ok(json!(false))));
+        assert_eq!(std::fs::read(&target).unwrap(), b"another writer");
+        assert!(s.is_dirty("Untitled-1"));
+        s.read(|w| {
+            assert_eq!(w.editors.diffs.len(), 2);
+            assert_eq!(w.editors.tab_model(0).document().lines[0], "draft   ");
+            assert!(!w.save_as_pending("file", &target));
+            let file = w.editors.model("file", &target);
+            assert_eq!(file.is_some(), held_by_host);
+            if let Some(file) = file {
+                assert!(!file.is_dirty());
+                assert_eq!(file.document().lines[0], "");
+            }
+            assert_save_as_error_without_file_actions(w, &target);
+        });
+    }
+    let retry = s.dir.join("retry.txt");
+    let mut saved = save_all_as(&mut s, Some(retry.clone()));
+    pending_formatter(&s).reply.unwrap().send(Ok(json!([]))).unwrap();
+    s.cx.run_until_parked();
+    assert_eq!(saved.try_recv().unwrap(), Some(Ok(json!(true))));
+    assert_eq!(std::fs::read(retry).unwrap(), b"draft");
+    assert_eq!(std::fs::read(s.dir.join("opened.txt")).unwrap(), b"another writer");
+}
+
+fn assert_save_as_error_without_file_actions(w: &Workbench, target: &Path) {
+    let uri = crate::editor::uri_string("file", target);
+    let error = w.notifications.model.items.iter().find(|item| item.id.as_deref() == Some(uri.as_str())).unwrap();
+    assert!(error.message.text().contains("Save As"));
+    assert!(error.primary.is_empty() && error.secondary.is_empty(), "the destination no longer contains the failed revision");
+}
+
 #[gpui::test]
 fn cancelled_or_failed_save_all_preserves_both_diffs_and_their_draft(cx: &mut TestAppContext) {
     let mut s = draft_in_two_diffs("diff-save-all-failed", cx);
+    s.workbench.update(s.cx, |w, _| w.update_user_setting("editor.formatOnSave", json!(true)));
     let ids = s.read(|w| w.editors.editors.iter().map(|tab| tab.model_id).collect::<Vec<_>>());
-    for destination in [None, Some(s.dir.join("User"))] {
-        let crate::commands::Outcome::Pending(mut saved) = s.workbench.update(s.cx, |w, cx| w.save_all(true, cx)) else { panic!("Save All waits for the picker") };
-        s.cx.run_until_parked();
-        s.cx.simulate_new_path_selection(|_| destination.clone());
-        s.cx.run_until_parked();
+    for destination in [None, Some(s.dir.join("User")), Some(s.dir.join("missing/fail.txt"))] {
+        let mut saved = save_all_as(&mut s, destination.clone());
         assert_eq!(saved.try_recv().unwrap(), Some(Ok(json!(false))));
         s.read(|w| {
+            if let Some(target) = &destination { assert_save_as_error_without_file_actions(w, target); }
             assert_eq!(w.editors.editors.iter().map(|tab| tab.model_id).collect::<Vec<_>>(), ids);
             for index in 0..2 {
                 let draft = w.editors.tab_model(index);
@@ -320,6 +891,57 @@ fn closing_one_of_two_diffs_keeps_the_shared_draft(cx: &mut TestAppContext) {
     });
     s.run("workbench.action.closeActiveEditor", vec![]);
     assert_eq!(s.read(|w| w.dialogs.len()), 1);
+}
+
+fn draft_in_separate_groups<'a>(name: &str, cx: &'a mut TestAppContext) -> Untitled<'a> {
+    let mut s = draft_in_two_diffs(name, cx);
+    s.run("workbench.action.moveEditorToNextGroup", vec![]);
+    s.read(|w| {
+        let groups = w.groups_in_grid_order();
+        assert_eq!(groups.len(), 2);
+        let diff = |group| &w.editors.diffs[&w.editors.group_active_tab(group).unwrap().model_id];
+        assert_ne!(diff(groups[0]).original, diff(groups[1]).original);
+        assert_eq!(diff(groups[0]).modified, diff(groups[1]).modified);
+    });
+    s
+}
+
+#[gpui::test]
+fn closing_a_diff_by_its_published_id_keeps_a_different_diff_of_the_draft_in_another_group(cx: &mut TestAppContext) {
+    let mut s = draft_in_separate_groups("diff-close-other-group", cx);
+    let closed = s.workbench.update_in(s.cx, |w, window, cx| {
+        let id = w.host.published_tab_id(w.editors.id, w.editors.active_tab().unwrap()).unwrap().to_owned();
+        w.close_tabs(&[json!(id)], window, cx)
+    });
+    assert!(matches!(closed, crate::commands::Outcome::Ready(Ok(Value::Bool(true)))));
+    s.cx.run_until_parked();
+    s.read(|w| {
+        assert!(w.dialogs.is_empty() && w.text_files.reverted_drafts.is_empty());
+        assert_eq!(w.editors.diffs.len(), 1);
+        let draft = w.editors.editor_model(w.editors.all_tabs().next().unwrap());
+        assert!(draft.is_dirty());
+        assert_eq!(draft.document().lines[0], "draft   ");
+    });
+    close_shared_draft(&mut s, 2); // Cancel the last close.
+    assert!(s.is_dirty("Untitled-1"));
+    assert_eq!(s.read(|w| w.editors.diffs.len()), 1);
+}
+
+#[gpui::test]
+fn close_all_prompts_only_on_the_last_group_editing_the_draft(cx: &mut TestAppContext) {
+    let mut s = draft_in_separate_groups("diff-close-all-groups", cx);
+    s.run("workbench.action.closeAllEditors", vec![]);
+    s.workbench.update(s.cx, |w, cx| {
+        assert_eq!(w.editors.diffs.len(), 1, "the first group needed no prompt");
+        assert_eq!(w.dialogs.len(), 1);
+        assert!(w.editors.tab_model(0).is_dirty());
+        w.close_custom_dialog(1, cx); // Don't Save
+    });
+    s.cx.run_until_parked();
+    s.read(|w| {
+        assert!(w.dialogs.is_empty() && w.editors.diffs.is_empty());
+        assert_eq!(w.text_files.reverted_drafts.len(), 1);
+    });
 }
 
 fn close_shared_draft(s: &mut Untitled<'_>, button: usize) {

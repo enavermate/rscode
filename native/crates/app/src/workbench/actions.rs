@@ -326,7 +326,7 @@ impl Workbench {
                     workbench.editors.move_editor(at, (index as usize).min(last));
                 }
             });
-            self.close_group_if_empty(group);
+            self.close_group_if_empty(group, cx);
         }
         self.editors_changed(cx);
         Outcome::done()
@@ -529,6 +529,12 @@ impl Workbench {
                         Some((close, discard, drafts))
                     };
                     let Some((close, discard, drafts)) = (if group == w.editors.id { targets(w) } else { w.with_group(group, targets) }) else { return };
+                    // A pending command can return focus to the secondary pane before the answer.
+                    // Closing its owning input removes that group, so it cannot be restored by with_group.
+                    let tabs = w.group_editors(group);
+                    if close.iter().any(|&index| w.editors.side_by_sides.get(&tabs[index].model_id) == Some(&w.editors.id)) {
+                        w.leave_side_group();
+                    }
                     // Do not synchronize the extension host with a temporarily active group.
                     if w.editors.id != group && !discard.is_empty() { return }
                     for path in drafts { w.revert_untitled(&path, cx); }
@@ -537,7 +543,7 @@ impl Workbench {
                         std::mem::take(&mut w.editors.closed_last_editor)
                     };
                     let last = if group == w.editors.id { finish(w) } else { w.with_group(group, finish) };
-                    if last { w.close_group_if_empty(group); }
+                    if last { w.close_group_if_empty(group, cx); }
                     w.editors_changed(cx);
                 });
             }
@@ -563,29 +569,38 @@ impl Workbench {
     }
 
     /// editorGroupView.ts `doHandleCloseConfirmation` and `isOpenedInOtherGroup`: a diff can close when its
-    /// primary side has a tab of its own. Closing that file still asks when it only remains in a diff.
+    /// primary side has a tab of its own. Identical sides share one working copy with the plain tab.
     fn should_confirm_close(&self, index: usize, closing: impl Fn(usize) -> bool) -> bool {
         if !self.tab_is_dirty(index) {
             return false;
         }
-        if let Some(diff) = self.editors.diffs.get(&self.editors.editors[index].model_id) {
-            if self.editors.editors.iter().any(|other| other.document().is(&diff.modified.scheme, &diff.modified.path)) {
-                return false;
-            }
-            // Reverting an untitled input disposes it. Keep a draft still edited by a
-            // different diff in this group, but confirm once when closing both views.
-            if diff.modified.scheme == "untitled" && self.editors.editors.iter().enumerate().any(|(at, other)| {
-                at != index && self.editors.diffs.get(&other.model_id).is_some_and(|input| input.modified == diff.modified) && !closing(at)
-            }) {
-                return false;
-            }
+        let tab = &self.editors.editors[index];
+        let copy = self.tab_working_copy(tab);
+        if copy.document().scheme == "untitled" {
+            // Reverting a draft empties it for every view, even diffs with different originals.
+            // Groups close in turn, so only the last group still showing it needs to confirm.
+            let shares = |other: &OpenEditor| Rc::ptr_eq(&copy.model, &self.tab_working_copy(other).model);
+            return !self.editors.editors.iter().enumerate().any(|(at, other)| at != index && shares(other) && !closing(at))
+                && !self.editors.other_groups.iter().any(|group| !self.editors.is_side_group(group.id) && group.editors.iter().any(shares));
+        }
+        if let Some(diff) = self.editors.diffs.get(&tab.model_id)
+            && self.editors.editors.iter().any(|other| other.document().is(&diff.modified.scheme, &diff.modified.path))
+        {
+            return false;
+        }
+        if !self.editors.plain_side_by_sides.is_empty() && self.editors.editors.iter().enumerate().any(|(at, other)| {
+            at != index && Rc::ptr_eq(&tab.model, &other.model) && !closing(at)
+                && (self.editors.plain_side_by_sides.contains(&tab.model_id) || self.editors.plain_side_by_sides.contains(&other.model_id))
+        }) {
+            return false;
         }
         !self.tab_is_opened_in_other_group(index)
     }
 
     fn tab_is_opened_in_other_group(&self, index: usize) -> bool {
         let tab = &self.editors.editors[index];
-        let mut others = self.editors.other_groups.iter().flat_map(|group| &group.editors);
+        // A secondary pane disappears together with its owner. Only independent groups count.
+        let mut others = self.editors.other_groups.iter().filter(|group| !self.editors.is_side_group(group.id)).flat_map(|group| &group.editors);
         if let Some(diff) = self.editors.diffs.get(&tab.model_id) {
             return others.any(|other| {
                 other.document().is(&diff.modified.scheme, &diff.modified.path) || self.editors.diffs.get(&other.model_id).is_some_and(|input| {

@@ -30,6 +30,7 @@ pub mod clipboard;
 pub mod commands;
 pub mod cursor_undo;
 pub mod decoration_types;
+pub mod gutter_icon;
 mod comment;
 pub(crate) mod cursor;
 pub mod drag_and_drop;
@@ -76,7 +77,7 @@ use folding::{FoldingMarkers, FoldingModel};
 pub use edit::{ContentChange, ContentChanged, CursorEdit, EditReason, History, Pasted, Replace, char_column, end_of, selections_after, text_between, utf16_column, valid_position};
 pub use multicursor::{ANNOUNCES_CURSOR_CHANGE, ColumnSelectData, Reveal};
 pub use snippet::{SnippetText, expand as expand_snippet};
-pub use view::{LINE_HEIGHT, Scrollbar, VERTICAL_SCROLLBAR_WIDTH, VerticalReveal, Viewport};
+pub use view::{LINE_HEIGHT, SCROLL_BEYOND_LAST_COLUMN, Scrollbar, VERTICAL_SCROLLBAR_WIDTH, VerticalReveal, Viewport};
 
 pub struct TextDocument {
     /// The URI scheme: "file", "untitled", or the scheme of an extension's file system provider.
@@ -211,7 +212,17 @@ impl TextDocument {
     }
 
     pub fn is(&self, scheme: &str, path: &Path) -> bool {
-        self.scheme == scheme && self.path == path
+        if self.scheme != scheme || self.path != path {
+            return false;
+        }
+        if scheme == "file" || self.path.as_os_str() == path.as_os_str() {
+            return true;
+        }
+        // resources.ts ExtUri.getComparisonKey keeps a provider's query and fragment verbatim.
+        // Path comparison alone would fold separators even inside a query containing a URL.
+        let (stored, stored_fragment) = split_fragment(scheme, &self.path);
+        let (requested, fragment) = split_fragment(scheme, path);
+        stored_fragment == fragment && split_query(scheme, stored).1 == split_query(scheme, requested).1
     }
 
     /// For a Windows file tab, URI.toString folds the UNC host but preserves the share and file path.
@@ -915,6 +926,8 @@ pub struct OpenEditor {
     /// The widest line drawn so far, in pixels: the content width grows with it and never shrinks.
     max_line_width: f32,
     pub view_zones: Vec<view_zones::ViewZone>,
+    /// linesLayout.ts `getWhitespaceMinWidth`, in columns so a change of font scales the zones with the text.
+    max_zone_columns: f32,
     /// The extension decorations `$trySetDecorations` set on the editor showing this model.
     pub text_decorations: Vec<decoration_types::TextDecoration>,
     /// The model version this editor's cursors and folding regions were last placed in (`sync_with_model`).
@@ -991,7 +1004,7 @@ impl OpenEditor {
             let model = model.borrow();
             (model.version_id, word_wrap::WordWrap::new(&model.document.lines, model.document.too_large_for_tokenization))
         };
-        let mut editor = OpenEditor { seen_version, model, preview, sticky: false, model_id, last_active: 0, selections: vec![Selection::default()], cursor_changed: false, last_added: 0, leftovers: Vec::new(), past_injections: None, column_select: None, selection_start: None, smart_select: None, cursor_states: Default::default(), highlights: Vec::new(), word_query: None, value_set_replacement: None, selection_anchor: None, folding: FoldingModel::default(), syntax_folding: false, folded_imports: false, folding_stale: false, sticky_model: Default::default(), folding_limit: folding::MAX_FOLDING_REGIONS_FOR_INDENT, folding_limited: None, sticky_outline: None, scroll: Scroll::default(), reveal_after_layout: None, max_line_width: 0., view_zones: Vec::new(), snippet_session: None, auto_closed: Vec::new(), word_wrap, shaped_lines: RefCell::default(), text_decorations: Vec::new(), injected_text: Vec::new(), hidden_text: Vec::new(), cursor_style_override: None, line_numbers_override: None, peek_preview: None };
+        let mut editor = OpenEditor { seen_version, model, preview, sticky: false, model_id, last_active: 0, selections: vec![Selection::default()], cursor_changed: false, last_added: 0, leftovers: Vec::new(), past_injections: None, column_select: None, selection_start: None, smart_select: None, cursor_states: Default::default(), highlights: Vec::new(), word_query: None, value_set_replacement: None, selection_anchor: None, folding: FoldingModel::default(), syntax_folding: false, folded_imports: false, folding_stale: false, sticky_model: Default::default(), folding_limit: folding::MAX_FOLDING_REGIONS_FOR_INDENT, folding_limited: None, sticky_outline: None, scroll: Scroll::default(), reveal_after_layout: None, max_line_width: 0., view_zones: Vec::new(), max_zone_columns: 0., snippet_session: None, auto_closed: Vec::new(), word_wrap, shaped_lines: RefCell::default(), text_decorations: Vec::new(), injected_text: Vec::new(), hidden_text: Vec::new(), cursor_style_override: None, line_numbers_override: None, peek_preview: None };
         editor.refresh_highlights();
         editor.refresh_folding_ranges();
         editor
@@ -1047,8 +1060,12 @@ pub struct GroupState {
 }
 
 impl GroupState {
+    pub fn active_tab_id(&self) -> Option<u32> {
+        self.recent.first().copied()
+    }
+
     pub fn active_index(&self) -> Option<usize> {
-        let id = *self.recent.first()?;
+        let id = self.active_tab_id()?;
         self.editors.iter().position(|editor| editor.model_id == id)
     }
 }
@@ -1164,6 +1181,8 @@ pub struct EditorGroup {
     pub drawn: Option<u32>,
     /// `$registerTextEditorDecorationType` render options by decoration type key, read once.
     pub decoration_types: HashMap<String, decoration_types::DecorationType>,
+    /// A late icon read belongs to one registration, even when the host reuses its key.
+    pub next_decoration_order: usize,
     pub disposed: model_service::DisposedModels,
     /// The workbench's `IUndoRedoService`, shared by its text models and its file edits.
     pub undo_redo: edit_stack::UndoService,
@@ -1490,6 +1509,12 @@ impl EditorGroup {
         self.insert(editor, preview);
     }
 
+    /// A separate pinned input can share the model of an existing tab in the same group.
+    pub(crate) fn open_shared_model(&mut self, model: SharedModel) {
+        self.next_model_id += 1;
+        self.insert(OpenEditor::of_model(model, false, self.next_model_id), false);
+    }
+
     /// Shows `document` in the editor at `index`, in place of the model it showed, and activates it.
     pub fn replace(&mut self, index: usize, document: TextDocument) {
         let mut editor = self.create_model(document, false);
@@ -1580,8 +1605,8 @@ impl EditorGroup {
 
     /// A model whose editor went: its file's view state is kept; a model something else references stays, else it
     /// is disposed.
-    fn keep_or_dispose(&mut self, model: OpenEditor) {
-        self.save_view_state(&model);
+    fn keep_or_dispose(&mut self, mut model: OpenEditor) {
+        self.save_view_state(&mut model);
         // A diff's side editors hold the model too, but the model stays in `models` for `model` to find.
         let side_editors = self.diffs.values().flat_map(|diff| [&diff.original_editor, &diff.modified_editor]).flatten().chain(self.multi_diffs.values().flat_map(MultiDiffInput::editors)).chain(self.merges.values().flat_map(|merge| &merge.input_editors).flatten()).chain(self.peek_editors.iter().map(|peek| &peek.editor));
         let diff_editors = side_editors.filter(|editor| Rc::ptr_eq(&editor.model, &model.model)).count();
@@ -1658,6 +1683,13 @@ impl EditorGroup {
     /// The secondary side's group of the active side by side editor.
     pub fn side_group(&self) -> Option<u32> {
         self.side_by_sides.get(&self.active_tab()?.model_id).copied()
+    }
+
+    /// The other view of a plain side by side input with identical sides.
+    pub(crate) fn identical_secondary(&self, tab: &OpenEditor) -> Option<&OpenEditor> {
+        if !self.plain_side_by_sides.contains(&tab.model_id) { return None }
+        let secondary = self.group_active_tab(*self.side_by_sides.get(&tab.model_id)?)?;
+        Rc::ptr_eq(&tab.model, &secondary.model).then_some(secondary)
     }
 
     /// The group whose side by side editor shows the secondary group `side`.
@@ -1793,12 +1825,18 @@ impl EditorGroup {
         let (editors, active) = self.group_tabs(side);
         let secondary = &editors[active.expect("a secondary side shows its editor")];
         let (model, view_state) = (secondary.model.clone(), secondary.view_state(self.viewport));
+        self.attach_secondary_editor(copy, model, &view_state, self.plain_side_by_sides.contains(&source));
+    }
+
+    /// Attach an independent secondary view to a new side by side input, outside the group grid.
+    pub(crate) fn attach_secondary_editor(&mut self, entry: u32, model: SharedModel, view_state: &serde_json::Value, plain: bool) {
+        if self.side_by_sides.contains_key(&entry) { return }
         self.next_model_id += 1;
         let mut secondary = OpenEditor::of_model(model, false, self.next_model_id);
-        secondary.restore_view_state(&view_state, self.viewport);
-        let side = self.add_side_group(copy);
-        if self.plain_side_by_sides.contains(&source) {
-            self.plain_side_by_sides.insert(copy);
+        secondary.restore_view_state(view_state, self.viewport);
+        let side = self.add_side_group(entry);
+        if plain {
+            self.plain_side_by_sides.insert(entry);
         }
         let group = self.other_groups.iter_mut().find(|group| group.id == side).expect("just added");
         group.recent.push(secondary.model_id);
@@ -1951,12 +1989,16 @@ impl EditorGroup {
     /// textModelResolverService.ts `destroyReferencedObject`: a diff, multi diff or merge editor's side, a peek widget's
     /// editor or an unexpired host reference holds a model, and a dirty one waits for `canDispose`.
     fn is_referenced(&self, model: &OpenEditor, now: Instant) -> bool {
+        model.is_dirty() || self.has_model_reference(model, now)
+    }
+
+    pub(crate) fn has_model_reference(&self, model: &OpenEditor, now: Instant) -> bool {
         let shows = |side: &crate::diff_editor::Side| model.document().is(&side.scheme, &side.path);
         let shown_in_diff = self.diffs.values().any(|diff| shows(&diff.original) || shows(&diff.modified))
             || self.multi_diffs.values().any(|input| input.shows(model))
             || self.merges.values().any(|merge| [&merge.base, &merge.input1.side, &merge.input2.side, &merge.result].into_iter().any(shows))
             || self.peek_editors.iter().any(|peek| Rc::ptr_eq(&peek.editor.model, &model.model));
-        model.is_dirty() || shown_in_diff || model.text_model().host_reference.is_some_and(|opened| now.duration_since(opened) < HOST_REFERENCE_AGE)
+        shown_in_diff || model.text_model().host_reference.is_some_and(|opened| now.duration_since(opened) < HOST_REFERENCE_AGE)
     }
 
     /// Forgets the diff, multi diff, merge or side by side editor whose entry was `model_id`.
@@ -2109,8 +2151,11 @@ impl EditorGroup {
     }
 
     /// `updateEditorViewState` of a file editor (`tracksEditorViewState`: `FileEditorInput` only).
-    pub fn save_view_state(&mut self, editor: &OpenEditor) {
+    pub fn save_view_state(&mut self, editor: &mut OpenEditor) {
         if on_disk(&editor.document().scheme) {
+            // A revert or undo in a different view may have removed lines under these cursors
+            // since the last frame. Save only positions from the current model version.
+            editor.sync_with_model();
             self.view_states.save(&editor.document().uri_string(), editor.view_state(self.viewport));
         }
     }
@@ -2298,6 +2343,26 @@ mod tests {
         let recent = group.recent.clone();
         group.activate(1);
         assert_eq!((group.active_index(), &group.recent), (Some(0), &recent));
+    }
+
+    #[test]
+    fn closing_a_shared_file_view_after_undo_records_a_cursor_on_the_remaining_line() {
+        let document = TextDocument::from_text("file", Path::new("/w/a.txt"), "saved", "utf8".into(), None, &Languages::new(&[]), &crate::default_settings().lock().unwrap());
+        let uri = document.uri_string();
+        let mut group = EditorGroup::default();
+        group.open(document, false);
+        let saved = group.editors[0].alternative_version_id();
+        group.editors[0].move_to(Position::new(0, 5), false);
+        group.editors[0].type_text("\nsecond").unwrap();
+        group.open_shared_model(group.editors[0].model.clone());
+        group.editors[1].move_to(Position::new(1, 2), false);
+        group.editors[0].undo().unwrap();
+        assert_eq!(group.editors[0].alternative_version_id(), saved);
+        assert!(group.editors[1].needs_model_sync());
+        group.close(1);
+        let state = group.view_states.load(&uri).unwrap();
+        assert_eq!(state["cursorState"][0]["position"]["lineNumber"], 1);
+        assert_eq!(state["cursorState"][0]["selectionStart"]["lineNumber"], 1);
     }
 
     #[test]
