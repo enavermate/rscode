@@ -16,6 +16,7 @@ use super::host_requests::uri_parts;
 use super::search_editor_view::SEARCH_EDITOR_SCHEME;
 use super::text_files::SaveOptions;
 use crate::commands::Outcome;
+use crate::editor::OpenEditor;
 
 /// `MAX_CONFIRM_FILES` of platform/dialogs/common/dialogs.ts.
 const MAX_CONFIRM_FILES: usize = 10;
@@ -134,7 +135,7 @@ impl Workbench {
         });
         // `closeEditors({ savedOnly: true })`: dirty editors stay, so nothing asks.
         self.commands.register("workbench.action.closeUnmodifiedEditors", |workbench, _, window, cx| {
-            let saved = workbench.non_sticky_editors().into_iter().filter(|index| !workbench.editors.editors[*index].is_dirty()).collect();
+            let saved = workbench.non_sticky_editors().into_iter().filter(|index| !workbench.tab_is_dirty(*index)).collect();
             workbench.close_editors(saved, window, cx)
         });
         // breadcrumbsControl.ts `CopyBreadcrumbPath`: the active editor's symbol path, `breadcrumbs.symbolPathSeparator` between.
@@ -189,26 +190,29 @@ impl Workbench {
 
     /// editorService.ts `saveAll`: the dirty editors of every group, untitled ones only with `include_untitled`.
     pub(super) fn save_all_editors(&mut self, include_untitled: bool, cx: &mut Context<Self>) -> Vec<oneshot::Receiver<bool>> {
-        let dirty: Vec<(u32, usize)> = self.dirty_editors_in_groups().into_iter().filter(|&(group, index)| include_untitled || self.group_editors(group)[index].document().scheme != "untitled").collect();
+        let dirty: Vec<(u32, usize)> = self.dirty_editors_in_groups().into_iter().filter(|&(group, index)| include_untitled || self.group_working_copy(group, index).document().scheme != "untitled").collect();
         let mut saves: Vec<_> = dirty.into_iter().map(|(group, index)| self.with_group(group, |workbench| workbench.save_editor(index, cx))).collect();
         saves.extend(self.save_dirty_notebooks(cx));
         saves
     }
 
     pub(super) fn dirty_editors(&self) -> Vec<usize> {
-        (0..self.editors.editors.len()).filter(|index| self.editors.editors[*index].is_dirty()).collect()
+        let mut seen = HashSet::new();
+        self.editors.editors.iter().enumerate().filter_map(|(index, tab)| {
+            let editor = self.tab_working_copy(tab);
+            (editor.is_dirty() && seen.insert(editor.model_id)).then_some(index)
+        }).collect()
     }
 
     /// The dirty editors of every group as (group, index in the group), each working copy once: a file open in two
     /// groups is one model.
     pub(super) fn dirty_editors_in_groups(&self) -> Vec<(u32, usize)> {
-        let mut seen = Vec::new();
+        let mut seen = HashSet::new();
         let mut dirty = Vec::new();
         for group in self.editors.group_ids_mru() {
-            for (index, editor) in self.group_editors(group).iter().enumerate().filter(|(_, editor)| editor.is_dirty()) {
-                let key = (editor.document().scheme.clone(), editor.document().path.clone());
-                if !seen.contains(&key) {
-                    seen.push(key);
+            for (index, tab) in self.group_editors(group).iter().enumerate() {
+                let editor = self.tab_working_copy(tab);
+                if editor.is_dirty() && seen.insert((editor.document().scheme.clone(), editor.document().path.clone())) {
                     dirty.push((group, index));
                 }
             }
@@ -217,8 +221,22 @@ impl Workbench {
     }
 
     /// The editors of `group` in tab order, the active group's included.
-    pub(super) fn group_editors(&self, group: u32) -> &[crate::editor::OpenEditor] {
+    fn group_editors(&self, group: u32) -> &[OpenEditor] {
         self.editors.group(group).map_or(&self.editors.editors, |group| &group.editors)
+    }
+
+    pub(super) fn group_working_copy(&self, group: u32, index: usize) -> &OpenEditor {
+        self.tab_working_copy(&self.group_editors(group)[index])
+    }
+
+    /// sideBySideEditorInput.ts delegates dirty, save and revert to the primary side. A merge edits its result.
+    /// A notebook owns its working copy even while one of its cells has focus.
+    fn tab_working_copy<'a>(&'a self, tab: &'a OpenEditor) -> &'a OpenEditor {
+        if self.editors.diffs.contains_key(&tab.model_id) || self.editors.merges.contains_key(&tab.model_id) {
+            self.editors.editor_model(tab)
+        } else {
+            tab
+        }
     }
 
     /// dirtyFilesIndicator.ts: the explorer's badge counts the dirty working copies, each resource once (a split
@@ -400,22 +418,24 @@ impl Workbench {
         if indices.is_empty() {
             return Outcome::done();
         }
-        let dirty: Vec<usize> = indices.iter().copied().filter(|index| self.tab_is_dirty(*index) && !self.tab_is_opened_in_other_group(*index)).collect();
+        let dirty: Vec<usize> = indices.iter().copied().filter(|&index| self.should_confirm_close(index)).collect();
         // showSaveConfirm answers Don't Save without a dialog while extension tests run.
         if dirty.is_empty() || self.skip_dialogs {
             indices.sort_unstable();
             self.discard_and_close(&dirty, &indices, cx);
             return Outcome::done();
         }
-        let names: Vec<String> = dirty.iter().map(|index| self.editor_name(&self.editors.editors[*index])).collect();
         // editorGroupView.ts keeps the inputs across handleCloseConfirmation. A tab's
         // position can belong to another editor by the time the answer arrives.
         let group = self.editors.id;
         let targets: Vec<_> = indices.iter().map(|&index| self.editors.editors[index].model_id).collect();
-        let prompted: Vec<_> = dirty.iter().map(|&index| {
-            let editor = &self.editors.editors[index];
-            Rc::new(CloseOrigin { group, tab: editor.model_id, revision: Cell::new(editor.text_model().version_id), path: editor.document().path.clone(), rejected: Cell::new(false) })
-        }).collect();
+        let (names, prompted): (Vec<_>, Vec<_>) = dirty.iter().map(|&index| {
+            let tab = &self.editors.editors[index];
+            let editor = self.tab_working_copy(tab);
+            let model = editor.text_model();
+            let origin = Rc::new(CloseOrigin { group, tab: tab.model_id, revision: Cell::new(model.version_id), path: model.document.path.clone(), rejected: Cell::new(false) });
+            (self.editor_name(editor), origin)
+        }).unzip();
         let answer = self.show_save_confirm(&names, window, cx);
         let (sender, receiver) = futures::channel::oneshot::channel();
         cx.spawn_in(window, async move |workbench, cx| {
@@ -425,7 +445,7 @@ impl Workbench {
                 for origin in &prompted {
                     let save = workbench.update(cx, |w, cx| {
                         let Some(index) = w.close_tab_index(group, origin.tab) else { return Ok(None) };
-                        let untitled = w.editors.group_tabs(group).0[index].document().scheme == "untitled";
+                        let untitled = w.group_working_copy(group, index).document().scheme == "untitled";
                         if untitled && (!origin.is_current(w) || !w.reserve_draft_close(origin)) {
                             return Err(());
                         }
@@ -447,13 +467,14 @@ impl Workbench {
                         let (mut close, mut discard, mut drafts) = (Vec::new(), Vec::new(), Vec::new());
                         for (index, editor) in w.editors.editors.iter().enumerate() {
                             if !targets.contains(&editor.model_id) { continue }
-                            if w.tab_is_dirty(index) && !w.tab_is_opened_in_other_group(index) {
+                            if w.should_confirm_close(index) {
                                 let Some(origin) = prompted.iter().find(|o| o.tab == editor.model_id) else { return None };
-                                if (answer == ConfirmResult::Save && editor.document().scheme != "untitled") || !origin.is_current(w) {
+                                let document = w.tab_working_copy(editor).document();
+                                if (answer == ConfirmResult::Save && document.scheme != "untitled") || !origin.is_current(w) {
                                     return None;
                                 }
-                                if editor.document().scheme == "untitled" {
-                                    drafts.push(editor.document().path.clone());
+                                if document.scheme == "untitled" {
+                                    drafts.push(document.path.clone());
                                 } else {
                                     discard.push(index);
                                 }
@@ -496,18 +517,47 @@ impl Workbench {
         }
     }
 
-    /// editorGroupView.ts `isOpenedInOtherGroup`: another group has a tab of the same document, a diff or merge
-    /// editor only matching itself.
+    /// editorGroupView.ts `doHandleCloseConfirmation` and `isOpenedInOtherGroup`: a diff can close when its
+    /// primary side has a tab of its own. Closing that file still asks when it only remains in a diff.
+    fn should_confirm_close(&self, index: usize) -> bool {
+        if !self.tab_is_dirty(index) {
+            return false;
+        }
+        if let Some(diff) = self.editors.diffs.get(&self.editors.editors[index].model_id)
+            && self.editors.editors.iter().any(|other| other.document().is(&diff.modified.scheme, &diff.modified.path))
+        {
+            return false;
+        }
+        !self.tab_is_opened_in_other_group(index)
+    }
+
     fn tab_is_opened_in_other_group(&self, index: usize) -> bool {
-        let compound = |editor: &crate::editor::OpenEditor| self.editors.diffs.contains_key(&editor.model_id) || self.editors.merges.contains_key(&editor.model_id);
-        let editor = &self.editors.editors[index];
-        let document = editor.document();
-        !compound(editor) && self.editors.other_groups.iter().flat_map(|group| &group.editors).any(|other| !compound(other) && other.document().is(&document.scheme, &document.path))
+        let tab = &self.editors.editors[index];
+        let mut others = self.editors.other_groups.iter().flat_map(|group| &group.editors);
+        if let Some(diff) = self.editors.diffs.get(&tab.model_id) {
+            return others.any(|other| {
+                other.document().is(&diff.modified.scheme, &diff.modified.path) || self.editors.diffs.get(&other.model_id).is_some_and(|input| {
+                    input.original == diff.original && input.modified == diff.modified && input.custom == diff.custom
+                })
+            });
+        }
+        if let Some(merge) = self.editors.merges.get(&tab.model_id) {
+            return others.filter_map(|other| self.editors.merges.get(&other.model_id)).any(|input| {
+                input.base == merge.base && input.input1.side == merge.input1.side && input.input2.side == merge.input2.side && input.result == merge.result
+            });
+        }
+        let document = tab.document();
+        others.any(|other| {
+            if let Some(diff) = self.editors.diffs.get(&other.model_id) {
+                return diff.original == diff.modified && document.is(&diff.modified.scheme, &diff.modified.path);
+            }
+            !self.editors.merges.contains_key(&other.model_id) && other.document().is(&document.scheme, &document.path)
+        })
     }
 
     /// The tab's working copy is dirty: its text model, or a notebook tab's notebook.
     fn tab_is_dirty(&self, index: usize) -> bool {
-        let editor = &self.editors.editors[index];
+        let editor = self.tab_working_copy(&self.editors.editors[index]);
         match editor.document().scheme == crate::notebook::NOTEBOOK_EDITOR_SCHEME {
             true => {
                 let key = editor.document().path.to_string_lossy().into_owned();
@@ -535,7 +585,7 @@ impl Workbench {
     /// `editorService.revert` of one editor: a file's model reads its file again and is clean; an untitled model
     /// is emptied and answers true: its input is disposed (untitledTextEditorInput.ts), so the caller closes it.
     pub(super) fn revert_editor(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
-        let document = self.editors.editors[index].document();
+        let document = self.tab_working_copy(&self.editors.editors[index]).document();
         let (scheme, path) = (document.scheme.clone(), document.path.clone());
         drop(document);
         match scheme.as_str() {
@@ -577,7 +627,8 @@ pub(super) struct CloseOrigin {
 impl CloseOrigin {
     fn revision_in(&self, w: &Workbench) -> Option<u32> {
         let index = w.close_tab_index(self.group, self.tab)?;
-        Some(w.editors.group_tabs(self.group).0[index].text_model().version_id)
+        let model = w.group_working_copy(self.group, index).text_model();
+        (model.document.path == self.path).then_some(model.version_id)
     }
 
     pub(super) fn is_current(&self, w: &Workbench) -> bool {

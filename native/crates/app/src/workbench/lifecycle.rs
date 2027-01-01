@@ -53,7 +53,7 @@ impl Workbench {
     /// The names of the modified working copies (`workingCopyService.modifiedWorkingCopies`): dirty editors, then
     /// dirty notebooks, whose tabs are not dirty editors.
     fn modified_working_copy_names(&self) -> Vec<String> {
-        let mut names: Vec<String> = self.dirty_editors_in_groups().into_iter().map(|(group, index)| self.editor_name(&self.group_editors(group)[index])).collect();
+        let mut names: Vec<String> = self.dirty_editors_in_groups().into_iter().map(|(group, index)| self.editor_name(self.group_working_copy(group, index))).collect();
         names.extend(self.host.notebooks.models.iter().filter(|model| model.dirty).map(|model| crate::notebook::label(&model.uri)));
         names
     }
@@ -360,7 +360,7 @@ fn asks_before_close(setting: &Value, keyboard: bool) -> bool {
 /// up for hot exit or asks about it; without modified editors the window's backups go.
 async fn backup_tracker_before_shutdown(workbench: &WeakEntity<Workbench>, reason: ShutdownReason, cx: &mut AsyncWindowContext) -> bool {
     let Ok(auto_saves) = workbench.update(cx, |workbench, cx| {
-        let dirty: Vec<(u32, usize)> = workbench.dirty_editors_in_groups().into_iter().filter(|&(group, index)| workbench.auto_saved_on_shutdown(&workbench.group_editors(group)[index])).collect();
+        let dirty: Vec<(u32, usize)> = workbench.dirty_editors_in_groups().into_iter().filter(|&(group, index)| workbench.auto_saved_on_shutdown(workbench.group_working_copy(group, index))).collect();
         dirty.into_iter().map(|(group, index)| workbench.with_group(group, |workbench| workbench.save_editor(index, cx))).collect::<Vec<_>>()
     }) else {
         return false;

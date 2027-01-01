@@ -50,7 +50,7 @@ impl Workbench {
     }
 
     pub(super) fn save_group_editor(&mut self, group: u32, index: usize, options: SaveOptions, cx: &mut Context<Self>) -> oneshot::Receiver<bool> {
-        let document = self.editors.editor_model(&self.editors.group_tabs(group).0[index]).document();
+        let document = self.group_working_copy(group, index).document();
         let (scheme, path) = (document.scheme.clone(), document.path.clone());
         drop(document);
         if scheme == crate::notebook::NOTEBOOK_EDITOR_SCHEME {

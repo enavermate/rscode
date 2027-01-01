@@ -5,6 +5,7 @@ use exthost::scan::scan_extension;
 use gpui::{TestAppContext, VisualTestContext};
 use serde_json::{Value, json};
 
+use crate::commands::Outcome;
 use crate::host_sync::{HostMessage, HostSync};
 use crate::languages::Languages;
 use crate::theme::load_theme;
@@ -67,6 +68,123 @@ fn the_host_moves_and_closes_a_diff_tab_by_its_id(cx: &mut TestAppContext) {
     assert_eq!(request("$closeTab", vec![json!([id])], cx), Ok(json!(true)));
     cx.run_until_parked();
     assert!(workbench.read_with(cx, |workbench, _| workbench.editors.editors.is_empty()), "the diff tab closes");
+}
+
+fn dirty_diff<'a>(name: &str, cx: &'a mut TestAppContext) -> (PathBuf, gpui::Entity<Workbench>, Value, &'a mut VisualTestContext) {
+    let (dir, workbench, receiver, cx) = workbench_in(name, cx);
+    let (a, b) = (file_uri(&dir.join("a.txt")), file_uri(&dir.join("b.txt")));
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.update_setting("window.dialogStyle", json!("custom"));
+        drop(workbench.execute_command("_workbench.diff", vec![a, b, json!("DIFF")], window, cx));
+    });
+    cx.run_until_parked();
+    let opened = tab_operations(&receiver).into_iter().rfind(|operation| operation["kind"] == 0).unwrap();
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.editors.active_mut().unwrap().move_to(crate::editor::Position::new(1, 0), false);
+        window.focus(&workbench.editor_focus, cx);
+    });
+    cx.simulate_input("x");
+    cx.run_until_parked();
+    (dir, workbench, opened["tabDto"]["id"].clone(), cx)
+}
+
+fn host_close(workbench: &gpui::Entity<Workbench>, id: &Value, cx: &mut VisualTestContext) -> Outcome {
+    let request = exthost::session::ForwardedRequest { req: 1, proxy: "MainThreadEditorTabs", method: "$closeTab".into(), args: vec![json!([id])] };
+    let outcome = workbench.update_in(cx, |workbench, window, cx| workbench.handle_host_request(request, window, cx));
+    cx.run_until_parked();
+    outcome
+}
+
+fn answer_close(workbench: &gpui::Entity<Workbench>, outcome: Outcome, button: usize, closed: bool, cx: &mut VisualTestContext) {
+    let Outcome::Pending(mut result) = outcome else { panic!("$closeTab must wait for the modified file's save prompt") };
+    workbench.update(cx, |workbench, cx| {
+        assert_eq!(workbench.dialogs[0].dialog.message, "Do you want to save the changes you made to b.txt?");
+        workbench.close_custom_dialog(button, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(result.try_recv().unwrap(), Some(Ok(json!(closed))));
+}
+
+/// editorGroupsService.test.ts 'closeEditors - dirty editor handling' through mainThreadEditorTabs.ts `$closeTab`.
+#[gpui::test]
+fn closing_the_only_diff_tab_can_cancel_then_discard_the_modified_side(cx: &mut TestAppContext) {
+    let (dir, workbench, id, cx) = dirty_diff("diff-tab-discard", cx);
+    workbench.update(cx, |workbench, _| workbench.editors.focus_diff_side(true));
+    answer_close(&workbench, host_close(&workbench, &id, cx), 2, false, cx); // Cancel
+    workbench.read_with(cx, |workbench, _| {
+        assert_eq!(workbench.editors.editors.len(), 1);
+        assert!(workbench.editors.active_diff().is_some());
+        let modified = workbench.editors.tab_model(0);
+        assert!(modified.is_dirty());
+        assert_eq!(modified.document().lines[1], "xTWO");
+    });
+    answer_close(&workbench, host_close(&workbench, &id, cx), 1, true, cx); // Don't Save
+    workbench.read_with(cx, |workbench, _| {
+        assert!(workbench.editors.editors.is_empty());
+        let modified = workbench.editors.model("file", &dir.join("b.txt")).unwrap();
+        assert!(!modified.is_dirty());
+        assert_eq!(modified.document().lines[1], "TWO");
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui::test]
+fn a_diff_close_keeps_edits_made_during_the_prompt_and_can_save_them(cx: &mut TestAppContext) {
+    let (dir, workbench, id, cx) = dirty_diff("diff-tab-save", cx);
+    let closing = host_close(&workbench, &id, cx);
+    type_at(&workbench, 1, "new ", cx);
+    answer_close(&workbench, closing, 1, false, cx); // Don't Save for the older revision
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.editors.tab_model(0).document().lines[1].clone()), "new xTWO");
+    answer_close(&workbench, host_close(&workbench, &id, cx), 0, true, cx); // Save
+    assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "one\nnew xTWO\nthree\ninserted\nfour");
+    assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "one\ntwo\nthree\nfour");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// editorGroupView.ts `doHandleCloseConfirmation`: the primary side still has its own tab.
+#[gpui::test]
+fn closing_a_diff_leaves_its_dirty_file_open_in_its_own_tab(cx: &mut TestAppContext) {
+    let (dir, workbench, id, cx) = dirty_diff("diff-tab-shared", cx);
+    workbench.update_in(cx, |workbench, window, cx| workbench.open_file(dir.join("b.txt"), true, window, cx));
+    workbench.read_with(cx, |workbench, _| {
+        assert_eq!(workbench.editors.editors.len(), 2);
+        assert_eq!(workbench.dirty_editors().len(), 1);
+        assert_eq!(workbench.dirty_editors_in_groups().len(), 1);
+    });
+    assert!(matches!(host_close(&workbench, &id, cx), Outcome::Ready(Ok(Value::Bool(true)))));
+    workbench.read_with(cx, |workbench, _| {
+        assert_eq!(workbench.editors.editors.len(), 1);
+        assert!(workbench.editors.active_diff().is_none());
+        let file = workbench.editors.active().unwrap();
+        assert!(file.is_dirty());
+        assert_eq!(file.document().lines[1], "xTWO");
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// editorGroupView.ts `isOpenedInOtherGroup`: only the last copy of the diff needs confirmation.
+#[gpui::test]
+fn closing_a_split_diff_leaves_the_modified_file_for_shutdown(cx: &mut TestAppContext) {
+    let (dir, workbench, id, cx) = dirty_diff("diff-tab-split", cx);
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.update_setting("files.hotExit", json!("off"));
+        drop(workbench.execute_command("workbench.action.splitEditor", vec![], window, cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.dirty_editors_in_groups().len()), 1);
+    assert!(matches!(host_close(&workbench, &id, cx), Outcome::Ready(Ok(Value::Bool(true)))));
+    workbench.update_in(cx, |workbench, window, cx| {
+        assert_eq!(workbench.editors.all_tabs().count(), 1);
+        assert!(workbench.editors.model("file", &dir.join("b.txt")).unwrap().is_dirty());
+        workbench.shutdown(crate::workbench::lifecycle::ShutdownReason::Quit, window, cx, |_, _, _| panic!("Cancel vetoes shutdown"));
+    });
+    cx.run_until_parked();
+    workbench.update(cx, |workbench, cx| {
+        assert_eq!(workbench.dialogs[0].dialog.message, "Do you want to save the changes you made to b.txt?");
+        workbench.close_custom_dialog(2, cx);
+    });
+    cx.run_until_parked();
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[gpui::test]
