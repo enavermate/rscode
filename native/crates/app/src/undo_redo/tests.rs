@@ -120,6 +120,65 @@ fn multi_resource_elements() {
     }
 }
 
+#[test]
+fn rolling_back_a_staged_edit_preserves_the_shared_redo_and_its_order() {
+    let mut service = UndoRedoService::default();
+    let split = TestElement { name: "both", parts: vec![("a", "first"), ("b", "second")] };
+    service.push("batch".into(), resources(&["a", "b"]), 0, 0, false, split);
+    service.push("typing".into(), resources(&["a"]), 0, 0, false, element("typing"));
+    assert_eq!(undo(&mut service, "a"), ["undo typing"]);
+    assert_eq!(undo(&mut service, "a"), ["confirm batch in 2 files", "undo both"]);
+    let before = service.create_snapshot("a");
+    let peer = service.create_snapshot("b");
+    assert!(service.defer_redo_discard("a"));
+    service.push("stage".into(), resources(&["a"]), 0, 0, false, element("stage"));
+    service.push("format".into(), resources(&["a"]), 0, 0, false, element("format"));
+    assert!(!service.can_redo("a"));
+    assert!(redo(&mut service, "b").is_empty(), "a shared redo cannot run against staged text");
+    service.push("other".into(), resources(&["c"]), 0, 0, false, element("other"));
+    assert_eq!(undo(&mut service, "c"), ["undo other"]); // collects otherwise unreferenced elements
+    service.restore_staged_snapshot(&before);
+    service.finish_redo_discard("a");
+    assert_eq!(service.create_snapshot("a"), before);
+    assert_eq!(service.create_snapshot("b"), peer);
+    assert_eq!(redo(&mut service, "b"), ["redo both"]);
+    assert_eq!(redo(&mut service, "a"), ["redo typing"]);
+    assert_eq!(redo(&mut service, "c"), ["redo other"]);
+    assert!(service.warnings.is_empty());
+}
+
+#[test]
+fn rollback_does_not_restore_a_redo_discarded_by_a_peer_edit() {
+    let mut service = UndoRedoService::default();
+    let split = TestElement { name: "both", parts: vec![("a", "first"), ("b", "second")] };
+    service.push("batch".into(), resources(&["a", "b"]), 0, 0, false, split);
+    assert_eq!(undo(&mut service, "a"), ["confirm batch in 2 files", "undo both"]);
+    let before = service.create_snapshot("a");
+    assert!(service.defer_redo_discard("a"));
+    service.push("stage".into(), resources(&["a"]), 0, 0, false, element("stage"));
+    service.push("independent".into(), resources(&["b"]), 0, 0, false, element("independent"));
+    service.restore_staged_snapshot(&before);
+    service.finish_redo_discard("a");
+    assert_eq!(redo(&mut service, "a"), ["redo first"]);
+    assert!(!service.can_redo("b"));
+    assert_eq!(undo(&mut service, "b"), ["undo independent"]);
+}
+
+#[test]
+fn committing_a_staged_edit_discards_only_its_own_redo() {
+    let mut service = UndoRedoService::default();
+    let split = TestElement { name: "both", parts: vec![("a", "first"), ("b", "second")] };
+    service.push("batch".into(), resources(&["a", "b"]), 0, 0, false, split);
+    assert_eq!(undo(&mut service, "a"), ["confirm batch in 2 files", "undo both"]);
+    assert!(service.defer_redo_discard("a"));
+    service.push("stage".into(), resources(&["a"]), 0, 0, false, element("stage"));
+    service.finish_redo_discard("a");
+    assert!(!service.can_redo("a"));
+    assert_eq!(redo(&mut service, "b"), ["redo second"]);
+    assert_eq!(undo(&mut service, "a"), ["undo stage"]);
+    assert_eq!(redo(&mut service, "a"), ["redo stage"]);
+}
+
 /// `UndoRedoGroup.None uses id 0`: elements pushed without a group do not run together.
 #[test]
 fn group_zero_is_no_group() {

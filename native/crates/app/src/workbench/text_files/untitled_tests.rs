@@ -293,7 +293,7 @@ fn saving_an_identical_diff_keeps_both_views_and_confirms_closing_the_one_dirty_
     let mut saved = save_all_as(&mut s, Some(target.clone()));
     assert_eq!(saved.try_recv().unwrap(), Some(Ok(json!(true))));
     assert!(!s.exists("Untitled-1"));
-    s.read(|w| {
+    let assert_views = |w: &Workbench| {
         assert!(w.editors.diffs.is_empty());
         assert_eq!(w.editors.editors.len(), 1);
         let primary = w.editors.active_tab().unwrap();
@@ -306,7 +306,12 @@ fn saving_an_identical_diff_keeps_both_views_and_confirms_closing_the_one_dirty_
         assert!(!primary.preview && !secondary.preview);
         assert_eq!(primary.selection().head, crate::editor::Position::new(0, 4));
         assert_eq!(secondary.selection().head, crate::editor::Position::new(0, 1));
-    });
+    };
+    s.read(assert_views);
+    s.run("workbench.action.closeActiveEditor", vec![]);
+    assert!(s.read(|w| w.editors.editors.is_empty() && w.editors.side_by_sides.is_empty() && w.dialogs.is_empty()));
+    s.run("workbench.action.reopenClosedEditor", vec![]);
+    s.read(assert_views);
     let owner = s.workbench.update(s.cx, |w, cx| {
         let owner = w.editors.id;
         w.activate_group(w.editors.side_group().unwrap());
@@ -402,7 +407,15 @@ fn saving_an_identical_diff_does_not_convert_the_existing_plain_file_tab(cx: &mu
         assert!(std::rc::Rc::ptr_eq(&plain.model, &pair.model));
         assert_ne!(w.host.published_tab_id(w.editors.id, plain), w.host.published_tab_id(w.editors.id, pair));
     });
-    s.workbench.update(s.cx, |w, cx| w.update_model("file", &target, "later", false, cx));
+    s.workbench.update(s.cx, |w, cx| {
+        w.update_model("file", &target, "later", false, cx);
+        for editor in w.editors.all_tabs_mut() {
+            editor.sync_with_model();
+            let column = if editor.model_id == existing { 2 } else { 1 };
+            editor.move_to(crate::editor::Position::new(0, column), false);
+        }
+        w.editors.active_mut().unwrap().move_to(crate::editor::Position::new(0, 4), false);
+    });
     s.run("workbench.action.closeActiveEditor", vec![]);
     s.read(|w| {
         assert!(w.dialogs.is_empty() && w.editors.side_by_sides.is_empty());
@@ -420,6 +433,9 @@ fn saving_an_identical_diff_does_not_convert_the_existing_plain_file_tab(cx: &mu
         assert!(!w.editors.side_by_sides.contains_key(&existing));
         assert!(std::rc::Rc::ptr_eq(&plain.model, &pair.model));
         assert!(std::rc::Rc::ptr_eq(&plain.model, &secondary.model));
+        assert_eq!(plain.selection().head, crate::editor::Position::new(0, 2));
+        assert_eq!(pair.selection().head, crate::editor::Position::new(0, 4));
+        assert_eq!(secondary.selection().head, crate::editor::Position::new(0, 1));
         assert!(plain.is_dirty());
         assert_eq!(plain.document().lines[0], "later");
     });
@@ -582,6 +598,89 @@ fn pending_organize_imports(s: &Untitled<'_>) -> HostMessage {
     s.host.try_iter().find(|m| m.method == "$provideCodeActions" && m.args[3]["only"] == "source.organizeImports").unwrap()
 }
 
+fn organize_imports_via_command(s: &mut Untitled<'_>) {
+    organize_imports_on_save(s);
+    s.workbench.update_in(s.cx, |w, window, cx| {
+        let register = exthost::session::ForwardedRequest { req: 1, proxy: "MainThreadCommands", method: "$registerCommand".into(), args: vec![json!("test.organize")] };
+        drop(w.handle_host_request(register, window, cx));
+    });
+}
+
+/// codeAction.ts `applyCodeAction` awaits the resolved command even when it supplies no edit.
+#[gpui::test]
+fn save_as_waits_for_a_resolved_source_command_before_replacing_the_file(cx: &mut TestAppContext) {
+    let mut s = untitled("save-as-source-command", "{}", cx);
+    let source = s.dir.join("source.txt");
+    let target = s.dir.join("saved.txt");
+    std::fs::write(&source, "original").unwrap();
+    s.workbench.update_in(s.cx, |w, window, cx| {
+        w.open_file(source.clone(), true, window, cx);
+        w.update_model("file", &source, "changed", false, cx);
+    });
+    organize_imports_via_command(&mut s);
+    let mut saved = s.workbench.update(s.cx, |w, cx| w.do_save_as("file", &source, target.clone(), Default::default(), cx));
+    s.cx.run_until_parked();
+    let action = pending_organize_imports(&s);
+    action.reply.unwrap().send(Ok(json!({ "cacheId": 1, "actions": [
+        { "title": "Order", "kind": "source.organizeImports", "cacheId": [1, 0] }
+    ] }))).unwrap();
+    s.cx.run_until_parked();
+    let resolve = s.host.try_iter().find(|m| m.method == "$resolveCodeAction").unwrap();
+    resolve.reply.unwrap().send(Ok(json!({ "command": { "id": "test.organize", "arguments": [action.args[1]] } }))).unwrap();
+    s.cx.run_until_parked();
+    let command = s.host.try_iter().find(|m| m.method == "$executeContributedCommand").expect("the resolved command runs");
+    assert_eq!(command.args, [json!("test.organize"), crate::editor::uri_value("file", &target)]);
+    assert!(saved.try_recv().unwrap().is_none() && !target.exists());
+    command.reply.unwrap().send(Ok(Value::Null)).unwrap();
+    s.cx.run_until_parked();
+    assert_eq!(saved.try_recv().unwrap(), Some(true));
+    assert_eq!(std::fs::read(&source).unwrap(), b"original");
+    assert_eq!(std::fs::read(&target).unwrap(), b"changed");
+    assert!(s.read(|w| w.editors.active_tab().unwrap().document().is("file", &target)));
+}
+
+#[gpui::test]
+fn save_as_rechecks_both_models_after_a_source_action_command(cx: &mut TestAppContext) {
+    let mut s = draft_in_two_diffs("diff-save-command-race", cx);
+    organize_imports_via_command(&mut s);
+    let target = s.dir.join("saved.txt");
+    std::fs::write(&target, "original").unwrap();
+    for edit_source in [true, false] {
+        let mut saved = save_all_as(&mut s, Some(target.clone()));
+        let action = pending_organize_imports(&s);
+        let insert = json!({ "range": { "startLineNumber": 1, "startColumn": 1, "endLineNumber": 1, "endColumn": 1 }, "text": "ordered " });
+        action.reply.unwrap().send(Ok(json!({ "actions": [{
+            "title": "Order", "kind": "source.organizeImports", "command": { "id": "test.organize" },
+            "edit": { "edits": [{ "resource": action.args[1], "textEdit": insert }] }
+        }] }))).unwrap();
+        s.cx.run_until_parked();
+        let command = s.host.try_iter().find(|m| m.method == "$executeContributedCommand").expect("the command follows the edit");
+        assert!(saved.try_recv().unwrap().is_none());
+        assert!(s.read(|w| w.editors.model("file", &target).unwrap().document().lines[0].starts_with("ordered ")));
+        if edit_source {
+            s.set_value("Untitled-1", "later");
+        } else {
+            s.workbench.update(s.cx, |w, cx| w.update_model("file", &target, "independent", false, cx));
+        }
+        command.reply.unwrap().send(Ok(Value::Null)).unwrap();
+        s.cx.run_until_parked();
+        assert_eq!(saved.try_recv().unwrap(), Some(Ok(json!(false))));
+        assert_eq!(std::fs::read(&target).unwrap(), b"original");
+        s.read(|w| {
+            assert!(!w.save_as_pending("file", &target));
+            assert_eq!(w.editors.diffs.len(), 2);
+            assert!(w.editors.tab_model(0).is_dirty());
+            assert_eq!(w.editors.tab_model(0).document().lines[0], "later");
+            let file = w.editors.model("file", &target);
+            if edit_source {
+                assert!(file.is_none());
+            } else {
+                assert!(file.is_some_and(|file| file.is_dirty() && file.document().lines[0] == "independent"));
+            }
+        });
+    }
+}
+
 #[gpui::test]
 fn save_all_keeps_a_newer_diff_draft_and_accepts_the_next_save_participants_edits(cx: &mut TestAppContext) {
     let mut s = draft_in_two_diffs("diff-save-all-newer", cx);
@@ -717,6 +816,93 @@ fn save_all_does_not_save_over_edits_to_the_target_while_the_formatter_is_pendin
     });
     advance_auto_save(&mut s);
     assert_eq!(std::fs::read(&target).unwrap(), b"another edit", "automatic saves resume after the reservation ends");
+}
+
+#[gpui::test]
+fn cancelled_save_as_preserves_dirty_tracking_across_undo_and_redo(cx: &mut TestAppContext) {
+    let mut s = draft_in_two_diffs("diff-save-rollback-undo", cx);
+    let target = s.dir.join("existing.txt");
+    std::fs::write(&target, "original").unwrap();
+    s.workbench.update_in(s.cx, |w, window, cx| {
+        w.open_file(target.clone(), true, window, cx);
+        w.update_model("file", &target, "saved", false, cx);
+    });
+    s.run("workbench.action.files.save", vec![]);
+    assert_eq!(std::fs::read(&target).unwrap(), b"saved");
+    format_save_all(&mut s);
+    let check = |w: &Workbench, text: &str, dirty: bool| {
+        let file = w.editors.active().unwrap();
+        assert!(file.document().is("file", &target));
+        assert_eq!(file.document().lines[0], text);
+        assert_eq!(file.is_dirty(), dirty);
+        (file.alternative_version_id(), file.text_model().version_id)
+    };
+    for (draft, before, previous, dirty) in [("changed", "saved", "original", false), ("changed again", "unsaved", "saved", true)] {
+        if dirty {
+            s.workbench.update(s.cx, |w, cx| w.update_model("file", &target, before, false, cx));
+        }
+        let (alternative, revision) = s.read(|w| check(w, before, dirty));
+        let mut saved = s.workbench.update(s.cx, |w, cx| w.do_save_as("untitled", Path::new("Untitled-1"), target.clone(), Default::default(), cx));
+        s.cx.run_until_parked();
+        let formatter = pending_formatter(&s);
+        let staged = s.read(|w| w.editors.model("file", &target).unwrap().text_model().version_id);
+        s.set_value("Untitled-1", draft);
+        formatter.reply.unwrap().send(Ok(json!([]))).unwrap();
+        s.cx.run_until_parked();
+        assert_eq!(saved.try_recv().unwrap(), Some(false));
+        assert_eq!(std::fs::read(&target).unwrap(), b"saved");
+        let (restored, rolled_back) = s.read(|w| check(w, before, dirty));
+        assert_eq!(restored, alternative);
+        assert!(revision < staged && staged < rolled_back);
+        s.run("undo", vec![]);
+        s.read(|w| check(w, previous, !dirty));
+        s.run("redo", vec![]);
+        let (redone, after_redo) = s.read(|w| check(w, before, dirty));
+        assert_eq!(redone, alternative);
+        assert!(after_redo > rolled_back);
+        s.workbench.update(s.cx, |w, cx| w.update_model("file", &target, "next edit", false, cx));
+        let (next, after_edit) = s.read(|w| check(w, "next edit", true));
+        assert_eq!(next, after_edit);
+        assert!(next > after_redo);
+        s.run("undo", vec![]);
+        assert_eq!(s.read(|w| check(w, before, dirty)).0, alternative);
+    }
+}
+
+#[gpui::test]
+fn cancelling_save_as_keeps_a_redo_that_predates_staging(cx: &mut TestAppContext) {
+    let mut s = draft_in_two_diffs("diff-save-rollback-redo", cx);
+    let target = s.dir.join("existing.txt");
+    std::fs::write(&target, "original").unwrap();
+    s.workbench.update_in(s.cx, |w, window, cx| {
+        w.open_file(target.clone(), true, window, cx);
+        w.update_model("file", &target, "prior edit", false, cx);
+    });
+    s.run("undo", vec![]);
+    let check = |w: &Workbench, text: &str, dirty: bool| {
+        let file = w.editors.active().unwrap();
+        assert!(file.document().is("file", &target));
+        assert_eq!(file.document().lines[0], text);
+        assert_eq!(file.is_dirty(), dirty);
+    };
+    s.read(|w| check(w, "original", false));
+    format_save_all(&mut s);
+    let mut save = s.workbench.update(s.cx, |w, cx| w.do_save_as("untitled", Path::new("Untitled-1"), target.clone(), Default::default(), cx));
+    s.cx.run_until_parked();
+    let formatter = pending_formatter(&s);
+    s.read(|w| check(w, "draft", true));
+    s.set_value("Untitled-1", "later");
+    formatter.reply.unwrap().send(Ok(json!([]))).unwrap();
+    s.cx.run_until_parked();
+    assert_eq!(save.try_recv().unwrap(), Some(false));
+    assert!(s.is_dirty("Untitled-1"));
+    assert!(s.read(|w| !w.save_as_pending("file", &target)));
+    s.read(|w| check(w, "original", false));
+    s.run("redo", vec![]);
+    s.read(|w| check(w, "prior edit", true));
+    s.run("undo", vec![]);
+    s.read(|w| check(w, "original", false));
+    assert_eq!(std::fs::read(&target).unwrap(), b"original");
 }
 
 #[gpui::test]

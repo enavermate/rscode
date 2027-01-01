@@ -482,13 +482,14 @@ impl Workbench {
             {
                 merge_resolved_code_action(&mut action, resolved);
             }
-            // After resolution, validate and apply the whole text batch and advance the target
-            // revision in one update. A command or a preview could resume after the guard went stale.
+            // Validate and apply the text batch in one update. Closing a draft can only act
+            // on that draft. An ordinary Save As can also run the action's command below.
             let applied = if let Some(guard) = &guard {
                 workbench.update(cx, |w, cx| {
                     if !guard.is_current(w) { return false }
                     let edit = &action["edit"];
-                    let allowed = action["command"].is_null() && (edit.is_null() || edit["edits"].as_array().is_some_and(|edits| {
+                    let command_allowed = action["command"].is_null() || matches!(guard, SaveGuard::SaveAs(_));
+                    let allowed = command_allowed && (edit.is_null() || edit["edits"].as_array().is_some_and(|edits| {
                         edits.iter().all(|edit| edit["textEdit"].is_object() && edit["metadata"]["needsConfirmation"] != true && edit["textEdit"]["insertAsSnippet"] != true
                             && super::host_requests::uri_parts(&edit["resource"]).is_ok_and(|(scheme, path)| guard.allows_text_edit(w, scheme, &path)))
                     }));
@@ -507,14 +508,16 @@ impl Workbench {
             };
             let command = window.update(cx, |_, window, cx| {
                 workbench.update(cx, |workbench, cx| {
-                    if !applied || guard.is_some() {
+                    let command = action["command"]["id"].as_str()?;
+                    if !applied || guard.as_ref().is_some_and(|guard| !guard.is_current(workbench)) {
                         return None;
                     }
-                    let command = action["command"]["id"].as_str()?;
                     let args = action["command"]["arguments"].as_array().cloned().unwrap_or_default();
                     Some(workbench.execute_command(command, args, window, cx))
                 })
             });
+            // Do not advance the guard after awaiting a command. The next action or the
+            // save continuation must detect intervening edits to either working copy.
             let result = match command {
                 Ok(Ok(Some(Outcome::Ready(result)))) => result,
                 Ok(Ok(Some(Outcome::Pending(pending)))) => pending.await.unwrap_or(Ok(Value::Null)),

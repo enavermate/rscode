@@ -122,6 +122,9 @@ pub struct UndoRedoService<E> {
     /// Boxed: a tree node keeps room for 11 values, and a 376 byte element left half of each empty.
     elements: BTreeMap<u64, Box<StackElement<E>>>,
     stacks: BTreeMap<String, ResourceEditStack>,
+    /// Only destinations with redo when Save As starts. The first push moves the future
+    /// here until the staged edits either commit or roll back.
+    deferred_redo: BTreeMap<String, Vec<u64>>,
     next_id: u64,
     next_order: u64,
     uri_comparison_key_computers: HashMap<String, fn(&Path) -> String>,
@@ -131,7 +134,7 @@ pub struct UndoRedoService<E> {
 
 impl<E> Default for UndoRedoService<E> {
     fn default() -> Self {
-        UndoRedoService { elements: BTreeMap::new(), stacks: BTreeMap::new(), next_id: 1, next_order: 1, uri_comparison_key_computers: HashMap::new(), warnings: Vec::new() }
+        UndoRedoService { elements: BTreeMap::new(), stacks: BTreeMap::new(), deferred_redo: BTreeMap::new(), next_id: 1, next_order: 1, uri_comparison_key_computers: HashMap::new(), warnings: Vec::new() }
     }
 }
 
@@ -171,9 +174,14 @@ impl<E: Split> UndoRedoService<E> {
         for (key, label) in resources {
             let stack = self.stacks.entry(key.clone()).or_insert_with(|| ResourceEditStack { label, past: Vec::new(), future: Vec::new(), locked: false, version: 1 });
             let future = std::mem::take(&mut stack.future);
-            dropped_future |= !future.is_empty();
             stack.past.push(id);
             stack.version += 1;
+            if future.is_empty() { continue }
+            if let Some(held) = self.deferred_redo.get_mut(&key).filter(|held| held.is_empty()) {
+                *held = future;
+                continue;
+            }
+            dropped_future = true;
             let label = stack.label.clone();
             for future in future {
                 self.remove_resource(future, &key, &label, RemovedResourceReason::NoParallelUniverses);
@@ -231,7 +239,6 @@ impl<E: Split> UndoRedoService<E> {
         self.stacks.get(key).is_some_and(|stack| !stack.past.is_empty())
     }
 
-    #[cfg(test)]
     pub fn can_redo(&self, key: &str) -> bool {
         self.stacks.get(key).is_some_and(|stack| !stack.future.is_empty())
     }
@@ -277,7 +284,8 @@ impl<E: Split> UndoRedoService<E> {
     /// `removeElements`: the resource's stack goes; the workspace elements on it can no longer run in it.
     pub fn remove_elements(&mut self, key: &str) {
         let Some(stack) = self.stacks.remove(key) else { return };
-        for id in stack.past.iter().chain(&stack.future) {
+        let held = self.deferred_redo.remove(key).unwrap_or_default();
+        for id in stack.past.iter().chain(&stack.future).chain(&held) {
             self.remove_resource(*id, key, &stack.label, RemovedResourceReason::ExternalRemoval);
         }
         self.collect_garbage();
@@ -311,9 +319,35 @@ impl<E: Split> UndoRedoService<E> {
         ResourceEditStackSnapshot { key: key.to_owned(), elements }
     }
 
+    /// Defer `ResourceEditStack.pushElement`'s removal of the original future. An unchanged
+    /// destination keeps its redo available and ordinary edits need no additional snapshot.
+    pub(crate) fn defer_redo_discard(&mut self, key: &str) -> bool {
+        if !self.can_redo(key) { return false }
+        self.deferred_redo.entry(key.to_owned()).or_default();
+        true
+    }
+
+    /// Apply the usual branch change unless rollback already put the future back.
+    pub(crate) fn finish_redo_discard(&mut self, key: &str) {
+        let Some(held) = self.deferred_redo.remove(key).filter(|ids| !ids.is_empty()) else { return };
+        let label = self.stacks[key].label.clone();
+        for id in held {
+            self.remove_resource(id, key, &label, RemovedResourceReason::NoParallelUniverses);
+        }
+        self.collect_garbage();
+    }
+
+    pub(crate) fn restore_staged_snapshot(&mut self, snapshot: &ResourceEditStackSnapshot) {
+        self.restore_snapshot_inner(snapshot, true);
+    }
+
     /// `restoreSnapshot`: the stack keeps the elements up to the first that differs from the snapshot; a stack
     /// left empty goes.
     pub fn restore_snapshot(&mut self, snapshot: &ResourceEditStackSnapshot) {
+        self.restore_snapshot_inner(snapshot, false);
+    }
+
+    fn restore_snapshot_inner(&mut self, snapshot: &ResourceEditStackSnapshot, staged: bool) {
         let Some(stack) = self.stacks.get_mut(&snapshot.key) else { return };
         let mut is_ok = true;
         let mut index = 0;
@@ -345,6 +379,14 @@ impl<E: Split> UndoRedoService<E> {
         }
         if let Some(before) = remove_future_before {
             stack.future.drain(..=before);
+        }
+        // Restore only the exact branch that followed the surviving past. A peer may
+        // have invalidated or split a workspace operation while the save was pending.
+        if staged && stack.future.is_empty()
+            && let Some(held) = self.deferred_redo.get_mut(&snapshot.key)
+            && snapshot.elements[stack.past.len()..].iter().eq(held.iter().rev())
+        {
+            stack.future = std::mem::take(held);
         }
         stack.version += 1;
         let label = stack.label.clone();
@@ -580,6 +622,11 @@ impl<E: Split> UndoRedoService<E> {
     /// `_checkWorkspaceUndo` / `_checkWorkspaceRedo`: `None` when the element can run in every resource, else
     /// what `_tryToSplitAndUndo` makes of it.
     fn check_workspace(&mut self, key: &str, id: u64, snapshot: &[(String, Option<u64>)], direction: Direction, check_invalidated: bool) -> Option<Next<E>> {
+        // Redo from a peer must neither apply to temporary text nor split the shared
+        // element just because one of its resources is temporarily staging a save.
+        if direction == Direction::Redo && self.deferred_redo.values().any(|ids| ids.contains(&id)) {
+            return Some(Next::Done);
+        }
         let element = &self.elements[&id];
         let Kind::Workspace { removed, invalidated } = &element.kind else { unreachable!("a resource element is not checked across files") };
         let label = element.label.as_str();
@@ -737,7 +784,7 @@ impl<E: Split> UndoRedoService<E> {
 
     /// Elements no stack holds any more are gone; a running one stays until it finishes or fails.
     fn collect_garbage(&mut self) {
-        let held: HashSet<u64> = self.stacks.values().flat_map(|stack| stack.past.iter().chain(&stack.future)).copied().collect();
+        let held: HashSet<u64> = self.stacks.values().flat_map(|stack| stack.past.iter().chain(&stack.future)).chain(self.deferred_redo.values().flatten()).copied().collect();
         self.elements.retain(|id, element| held.contains(id) || element.actual.is_none());
     }
 }

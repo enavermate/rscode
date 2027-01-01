@@ -1119,7 +1119,15 @@ pub struct ClosedEditor {
     pub path: PathBuf,
     pub index: usize,
     pub secondary: Option<PathBuf>,
+    pub(crate) paired_views: Option<Box<SideBySideViewState>>,
 }
+
+/// sideBySideEditor.ts `computeEditorViewState`: two views can share one resource.
+pub(crate) struct SideBySideViewState {
+    pub primary: serde_json::Value,
+    pub secondary: serde_json::Value,
+}
+
 /// The editor part's groups. The active group's editors and state are the fields below; the other groups wait
 /// in `other_groups`. Text models are shared by the editors of their resource in every group, so `models`,
 /// `diffs`, the disposed models and the view states are the part's.
@@ -1607,6 +1615,10 @@ impl EditorGroup {
     /// is disposed.
     fn keep_or_dispose(&mut self, mut model: OpenEditor) {
         self.save_view_state(&mut model);
+        self.release_editor_model(model);
+    }
+
+    fn release_editor_model(&mut self, model: OpenEditor) {
         // A diff's side editors hold the model too, but the model stays in `models` for `model` to find.
         let side_editors = self.diffs.values().flat_map(|diff| [&diff.original_editor, &diff.modified_editor]).flatten().chain(self.multi_diffs.values().flat_map(MultiDiffInput::editors)).chain(self.merges.values().flat_map(|merge| &merge.input_editors).flatten()).chain(self.peek_editors.iter().map(|peek| &peek.editor));
         let diff_editors = side_editors.filter(|editor| Rc::ptr_eq(&editor.model, &model.model)).count();
@@ -2236,12 +2248,31 @@ impl EditorGroup {
         self.pin(to);
     }
 
+    /// Both panes share the primary's model, so release it once and keep the two views
+    /// together in history, separate from a plain file tab's view state.
+    fn take_paired_views(&mut self, primary: &mut OpenEditor) -> Option<Box<SideBySideViewState>> {
+        self.identical_secondary(primary)?;
+        if primary.document().scheme != "file" { return None }
+        let side = self.side_by_sides[&primary.model_id];
+        let group = self.other_groups.iter_mut().find(|group| group.id == side)?;
+        let index = group.active_index()?;
+        let mut secondary = group.editors.remove(index);
+        primary.sync_with_model();
+        secondary.sync_with_model();
+        Some(Box::new(SideBySideViewState {
+            primary: primary.view_state(self.viewport),
+            secondary: secondary.view_state(group.viewport),
+        }))
+    }
+
     pub fn close(&mut self, index: usize) {
-        let closed = self.editors.remove(index);
+        let mut closed = self.editors.remove(index);
+        let mut paired = false;
         if on_disk(&closed.document().scheme) && !self.diffs.contains_key(&closed.model_id) {
-            let side = self.side_by_sides.get(&closed.model_id).map(|side| self.group_tabs(*side));
-            let secondary = side.and_then(|(editors, active)| Some(editors[active?].document().path.clone()));
-            self.closed.push(ClosedEditor { group: self.id, scheme: closed.document().scheme.clone(), path: closed.document().path.clone(), index, secondary });
+            let secondary = self.side_by_sides.get(&closed.model_id).and_then(|side| self.group_active_tab(*side)).map(|editor| editor.document().path.clone());
+            let paired_views = self.take_paired_views(&mut closed);
+            paired = paired_views.is_some();
+            self.closed.push(ClosedEditor { group: self.id, scheme: closed.document().scheme.clone(), path: closed.document().path.clone(), index, secondary, paired_views });
         }
         self.remove_input(&closed.model_id);
         let shown = self.recent.first().copied();
@@ -2255,7 +2286,11 @@ impl EditorGroup {
             self.recent.insert(0, neighbor);
         }
         self.shown_model_changed(shown);
-        self.keep_or_dispose(closed);
+        if paired {
+            self.release_editor_model(closed);
+        } else {
+            self.keep_or_dispose(closed);
+        }
         self.closed_last_editor = self.editors.is_empty();
     }
 }

@@ -267,8 +267,17 @@ impl Workbench {
             let Some(from) = self.editors.active_index().filter(|&i| self.editors.editors[i].document().is_on_disk(&closed.scheme, &closed.path)) else { return };
             if let Some(secondary) = &closed.secondary {
                 if identical {
-                    let editor = &self.editors.editors[from];
-                    let (entry, model, state) = (editor.model_id, editor.model.clone(), editor.view_state(self.editors.viewport));
+                    // sideBySideEditor.ts `loadViewState` restores each pane independently.
+                    let views = closed.paired_views.filter(|_| self.editors.disposed.setting_enabled("workbench.editor.restoreViewState", &closed.path));
+                    let editor = &mut self.editors.editors[from];
+                    let state = match views {
+                        Some(views) => {
+                            editor.restore_view_state(&views.primary, self.editors.viewport);
+                            views.secondary
+                        }
+                        None => serde_json::Value::Null,
+                    };
+                    let (entry, model) = (editor.model_id, editor.model.clone());
                     self.editors.attach_secondary_editor(entry, model, &state, true);
                 } else {
                     self.show_side_by_side(secondary, window, cx);

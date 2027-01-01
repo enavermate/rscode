@@ -137,21 +137,38 @@ pub(super) struct SaveAs {
 /// a tab or a host reference while the formatter is running.
 struct SaveAsTarget {
     text: String,
-    dirty: bool,
+    alternative_version: u32,
+    saved_version: u32,
     encoding: String,
     language: String,
     eol: &'static str,
     indentation: crate::editor::Indentation,
     undo: crate::undo_redo::ResourceEditStackSnapshot,
+    deferred_redo: Option<crate::editor::edit_stack::UndoService>,
 }
 
 impl SaveAsTarget {
     fn capture(file: &OpenEditor) -> Self {
         let document = file.document();
+        let key = file.undo_key();
+        let model = file.text_model();
+        let mut service = model.undo_redo.borrow_mut();
         Self {
-            text: document.lines.join(document.eol), dirty: file.is_dirty(), encoding: document.encoding.clone(),
+            text: document.lines.join(document.eol), encoding: document.encoding.clone(),
+            alternative_version: file.alternative_version_id(), saved_version: file.saved_alternative_version_id(),
             language: document.language_id.clone(), eol: document.eol, indentation: document.indentation,
-            undo: file.text_model().undo_redo.borrow().create_snapshot(&file.undo_key()),
+            undo: service.create_snapshot(&key),
+            deferred_redo: service.defer_redo_discard(&key).then(|| model.undo_redo.clone()),
+        }
+    }
+}
+
+impl Drop for SaveAsTarget {
+    fn drop(&mut self) {
+        // A successful save, a newer target edit or an abandoned participant all
+        // release the reservation. Only a rollback restores the old branch.
+        if let Some(service) = &self.deferred_redo {
+            service.borrow_mut().finish_redo_discard(&self.undo.key);
         }
     }
 }
@@ -188,20 +205,21 @@ impl SaveAs {
         if self.staged && Rc::strong_count(&file.model) == 1 && !w.editors.has_model_reference(file, std::time::Instant::now())
             && let Some(index) = w.editors.models.iter().position(|model| Rc::ptr_eq(&model.model, &file.model))
         {
-            undo.borrow_mut().restore_snapshot(&self.before.undo);
+            undo.borrow_mut().restore_staged_snapshot(&self.before.undo);
             w.editors.models.remove(index);
             w.editors_changed(cx);
             return;
         }
         // Restore only the destination revision we staged. Keep its original model and undo history.
         let before = &self.before;
-        w.update_model("file", &self.target, &before.text, !before.dirty, cx);
+        w.update_model("file", &self.target, &before.text, before.alternative_version == before.saved_version, cx);
         w.set_model_language("file", &self.target, &before.language, cx);
         let file = w.editors.model_mut("file", &self.target).expect("restored the reserved model");
         file.document_mut().encoding.clone_from(&before.encoding);
         file.document_mut().eol = before.eol;
         file.set_indentation(before.indentation);
-        undo.borrow_mut().restore_snapshot(&before.undo);
+        file.restore_alternative_version_ids(before.alternative_version, before.saved_version);
+        undo.borrow_mut().restore_staged_snapshot(&before.undo);
     }
 }
 
